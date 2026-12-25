@@ -653,6 +653,10 @@ export class ChatOrchestrator {
     }
     const allowGroupDm =
       group.kind === 'group' && (this.store.getSettings?.()?.allowAgentGroupDm ?? true);
+    const nativePassthrough =
+      group.kind === 'direct' &&
+      agent.providerId === 'dsh' &&
+      (this.store.getSettings?.()?.dshNativePassthrough ?? true);
     const ctx = buildAgentContext({
       group,
       agent,
@@ -667,7 +671,8 @@ export class ChatOrchestrator {
       sequence: req.sequence ?? null,
       pipeline: req.pipeline ?? null,
       excludeMessageIds: req.pipeline?.upstream?.messageId ? [req.pipeline.upstream.messageId] : [],
-      allowAgentGroupDm: allowGroupDm
+      allowAgentGroupDm: allowGroupDm,
+      nativePassthrough
     });
 
     let sessionId = member.externalSessionId;
@@ -807,6 +812,10 @@ export class ChatOrchestrator {
       agentId,
       providerId: agent.providerId
     });
+    const providerRecord = this.store.getCliProvider(agent.providerId);
+    const recentAttachments = delta
+      .filter((m) => m.senderType === 'user' && Array.isArray(m.metadata?.attachments))
+      .flatMap((m) => m.metadata?.attachments ?? []);
     let result: AdapterRunResult | null = null;
     let thrown: unknown = null;
     try {
@@ -819,6 +828,8 @@ export class ChatOrchestrator {
           sessionId,
           model: agent.model,
           reasoningEffort: agent.reasoningEffort,
+          cliVersion: providerRecord?.version ?? null,
+          attachments: recentAttachments.length > 0 ? recentAttachments : undefined,
           extraEnv,
           signal: run.controller.signal,
           timeoutMs: this.timeoutMs()

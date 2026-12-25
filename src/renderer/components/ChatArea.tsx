@@ -11,7 +11,9 @@ import {
   GitBranch,
   BarChart3,
   ShieldCheck,
-  ShieldAlert
+  ShieldAlert,
+  History,
+  Zap
 } from 'lucide-react';
 import appIconUrl from '../assets/app-icon.svg';
 import type { AgentRecord, ChatMode, CliProviderRecord, MessageRecord } from '@shared/types';
@@ -54,6 +56,12 @@ export const ChatArea: React.FC = () => {
   const setCreateGroupOpen = useAppStore((s) => s.setCreateGroupOpen);
   const updateGroup = useAppStore((s) => s.updateGroup);
   const updateGroupMember = useAppStore((s) => s.updateGroupMember);
+  const updateSettings = useAppStore((s) => s.updateSettings);
+  const dshNativePassthrough = useAppStore((s) => s.settings.dshNativePassthrough);
+  const openHarnessTab = useAppStore((s) => s.openHarnessTab);
+  const harnessSessions = useAppStore((s) => s.harnessSessions);
+  const harnessSessionsLoading = useAppStore((s) => s.harnessSessionsLoading);
+  const loadHarnessSessions = useAppStore((s) => s.loadHarnessSessions);
   const pickDirectory = useAppStore((s) => s.pickDirectory);
   const stopGroup = useAppStore((s) => s.stopGroup);
   const stopAll = useAppStore((s) => s.stopAll);
@@ -64,6 +72,7 @@ export const ChatArea: React.FC = () => {
   const setRawLogMessage = useAppStore((s) => s.setRawLogMessage);
 
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [dshSessionMenuOpen, setDshSessionMenuOpen] = useState(false);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -116,13 +125,16 @@ export const ChatArea: React.FC = () => {
     [groups]
   );
 
-  // Close mode menu on outside click
+  // Close dropdown menus on outside click
   useEffect(() => {
-    if (!modeMenuOpen) return;
-    const close = () => setModeMenuOpen(false);
+    if (!modeMenuOpen && !dshSessionMenuOpen) return;
+    const close = () => {
+      setModeMenuOpen(false);
+      setDshSessionMenuOpen(false);
+    };
     window.addEventListener('click', close);
     return () => window.removeEventListener('click', close);
-  }, [modeMenuOpen]);
+  }, [modeMenuOpen, dshSessionMenuOpen]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     const el = scrollRef.current;
@@ -263,6 +275,41 @@ export const ChatArea: React.FC = () => {
     );
   };
 
+  const handleToggleDshNative = async () => {
+    const next = !dshNativePassthrough;
+    await updateSettings({ dshNativePassthrough: next });
+    pushToast(
+      'info',
+      next
+        ? '已开启 Harness 原生直通：输入内容原样直达 DeepSeek Harness（含斜杠指令与桌面插件）'
+        : '已切换为 AgentsChat 包装模式'
+    );
+  };
+
+  const handleOpenDshSessionMenu = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const next = !dshSessionMenuOpen;
+    setDshSessionMenuOpen(next);
+    if (next) {
+      void loadHarnessSessions(null);
+    }
+  };
+
+  const handleSelectHarnessSession = async (sessionId: string | null, workspacePath?: string | null) => {
+    if (!directAgent) return;
+    setDshSessionMenuOpen(false);
+    await updateGroupMember(group.id, directAgent.id, { externalSessionId: sessionId });
+    if (workspacePath && !group.workspacePath) {
+      await updateGroup(group.id, { workspacePath });
+    }
+    pushToast(
+      'success',
+      sessionId
+        ? `已续接本机 Harness 会话 (${sessionId.slice(0, 16)}...)`
+        : '已切换为全新 Harness 会话'
+    );
+  };
+
   const handleAskOtherComment = (msg: MessageRecord, target?: AgentRecord) => {
     setReplyTo(group.id, msg);
     if (target) {
@@ -340,31 +387,155 @@ export const ChatArea: React.FC = () => {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            {/* DM Quick Read-Only / Allow-Write Toggle OR Group Mode Switcher */}
+            {/* DM Quick Read-Only / Allow-Write Toggle (+ DSH Harness Parity Controls) OR Group Mode Switcher */}
             {isDirect ? (
-              directMember && (
-                <button
-                  type="button"
-                  onClick={() => void handleToggleDirectWrite()}
-                  title={
-                    directMember.allowWrite
-                      ? '当前允许写入工作区，点击切换为只读沙箱'
-                      : '当前为只读沙箱，点击切换为允许写入'
-                  }
-                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                    directMember.allowWrite
-                      ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
-                      : 'border-[var(--wx-border-strong)] text-[var(--wx-text-secondary)] hover:bg-black/5 dark:hover:bg-white/10'
-                  }`}
-                >
-                  {directMember.allowWrite ? (
-                    <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
-                  ) : (
-                    <ShieldCheck className="h-3.5 w-3.5 text-[#07C160]" />
-                  )}
-                  <span>{directMember.allowWrite ? '允许写入' : '只读'}</span>
-                </button>
-              )
+              <div className="flex items-center gap-1.5">
+                {directAgent?.providerId === 'dsh' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleDshNative()}
+                      title={
+                        dshNativePassthrough
+                          ? 'Harness 原生直通已开启：输入原样发送给 DeepSeek Harness（支持全部桌面插件与原生指令），点击关闭'
+                          : '点击开启 Harness 原生直通模式'
+                      }
+                      className={`wx-pressable inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                        dshNativePassthrough
+                          ? 'border-[#2563EB]/40 bg-[#2563EB]/12 text-[#2563EB] dark:text-blue-300 hover:bg-[#2563EB]/20'
+                          : 'border-[var(--wx-border-strong)] text-[var(--wx-text-muted)] hover:bg-black/5 dark:hover:bg-white/10'
+                      }`}
+                    >
+                      <Zap className="h-3 w-3" />
+                      <span className="hidden lg:inline">Harness 原生</span>
+                    </button>
+
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={handleOpenDshSessionMenu}
+                        title={
+                          directMember?.externalSessionId
+                            ? `当前续接 Harness 会话: ${directMember.externalSessionId}（点击切换本机历史会话）`
+                            : '点击续接本机 DeepSeek Harness 历史会话'
+                        }
+                        className="wx-pressable inline-flex items-center gap-1 rounded-full border px-2 py-1 text-[11px] text-[var(--wx-text-secondary)] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                        style={{ borderColor: 'var(--wx-border-strong)' }}
+                      >
+                        <History className="h-3 w-3" />
+                        <span className="hidden xl:inline">
+                          {directMember?.externalSessionId ? '已接会话' : '历史会话'}
+                        </span>
+                      </button>
+
+                      {dshSessionMenuOpen && (
+                        <div
+                          className="wx-popover-in absolute right-0 top-full z-40 mt-1.5 w-[290px] overflow-hidden rounded-lg border shadow-xl"
+                          style={{
+                            backgroundColor: 'var(--wx-popover-bg)',
+                            borderColor: 'var(--wx-border-strong)'
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div
+                            className="flex items-center justify-between border-b px-3 py-2 text-[11px] font-medium text-[var(--wx-text-secondary)]"
+                            style={{ borderColor: 'var(--wx-border)' }}
+                          >
+                            <span>本机 DeepSeek Harness 会话</span>
+                            {directMember?.externalSessionId && (
+                              <button
+                                type="button"
+                                onClick={() => void handleSelectHarnessSession(null)}
+                                className="text-[10.5px] text-[#07C160] hover:underline cursor-pointer"
+                              >
+                                新建空白会话
+                              </button>
+                            )}
+                          </div>
+                          <div className="max-h-[260px] overflow-y-auto py-1">
+                            {harnessSessionsLoading ? (
+                              <div className="px-3 py-4 text-center text-[11px] text-[var(--wx-text-muted)]">
+                                正在读取 ~/.dsh/sessions ...
+                              </div>
+                            ) : harnessSessions.length === 0 ? (
+                              <div className="px-3 py-4 text-center text-[11px] text-[var(--wx-text-muted)]">
+                                暂未找到本机 Harness 历史会话
+                              </div>
+                            ) : (
+                              harnessSessions.map((sess) => {
+                                const active = directMember?.externalSessionId === sess.sessionId;
+                                return (
+                                  <button
+                                    key={sess.sessionId}
+                                    type="button"
+                                    onClick={() =>
+                                      void handleSelectHarnessSession(
+                                        sess.sessionId,
+                                        sess.workspacePath
+                                      )
+                                    }
+                                    className={`flex w-full flex-col gap-0.5 px-3 py-2 text-left transition-colors cursor-pointer ${
+                                      active
+                                        ? 'bg-[#07C160]/12 text-[#07C160]'
+                                        : 'text-[var(--wx-text-primary)] hover:bg-black/5 dark:hover:bg-white/10'
+                                    }`}
+                                  >
+                                    <div className="truncate text-[11.5px] font-medium">
+                                      {sess.title || sess.sessionId}
+                                    </div>
+                                    <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--wx-text-muted)]">
+                                      <span className="truncate font-mono">
+                                        {sess.workspaceLabel}
+                                      </span>
+                                      <span className="shrink-0">
+                                        {sess.updatedAt.slice(5, 16).replace('T', ' ')}
+                                      </span>
+                                    </div>
+                                  </button>
+                                );
+                              })
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => openHarnessTab()}
+                      title="打开完整内置 DeepSeek Harness 原生工作台"
+                      className="wx-pressable inline-flex items-center gap-1 rounded-full border border-[#07C160]/40 bg-[#07C160]/10 px-2.5 py-1 text-[11px] font-medium text-[#059669] dark:text-[#4ADE80] hover:bg-[#07C160]/20 cursor-pointer"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      <span>工作台</span>
+                    </button>
+                  </>
+                )}
+
+                {directMember && (
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleDirectWrite()}
+                    title={
+                      directMember.allowWrite
+                        ? '当前允许写入工作区，点击切换为只读沙箱'
+                        : '当前为只读沙箱，点击切换为允许写入'
+                    }
+                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                      directMember.allowWrite
+                        ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                        : 'border-[var(--wx-border-strong)] text-[var(--wx-text-secondary)] hover:bg-black/5 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    {directMember.allowWrite ? (
+                      <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
+                    ) : (
+                      <ShieldCheck className="h-3.5 w-3.5 text-[#07C160]" />
+                    )}
+                    <span>{directMember.allowWrite ? '允许写入' : '只读'}</span>
+                  </button>
+                )}
+              </div>
             ) : (
               <div className="relative">
                 <button

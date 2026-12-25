@@ -62,6 +62,11 @@ export interface BuildContextInput {
   excludeMessageIds?: string[];
   /** Whether to instruct the agent about `<dm-user>` private messaging in group chats. Default true. */
   allowAgentGroupDm?: boolean;
+  /**
+   * When true in a 1-on-1 direct conversation (e.g. DSH Harness Native mode), pass the user's
+   * raw message directly to the CLI without AgentsChat wrapper headers/boilerplate.
+   */
+  nativePassthrough?: boolean;
   options?: {
     /** Max messages to include in the transcript (newest kept). Default 40. */
     maxMessages?: number;
@@ -243,8 +248,40 @@ export function buildAgentContext(input: BuildContextInput): BuiltContext {
   const shown = truncated ? visible.slice(-maxMessages) : visible;
   const byId = new Map(delta.map((m) => [m.messageId, m] as const));
 
-  // 3) Header.
+  // 3) Native passthrough mode for 1-on-1 direct conversations (e.g. DeepSeek Harness parity):
+  //    Deliver the user's exact input directly without AgentsChat wrapper boilerplate so slash
+  //    commands, tools, and prompts behave identically to typing inside Harness.
   const isDirect = group.kind === 'direct';
+  if (isDirect && input.nativePassthrough) {
+    const rawBlocks: string[] = [];
+    for (const m of shown) {
+      if (m.senderType !== 'user') continue;
+      let chunk = truncate(m.content.trim(), maxChars);
+      if (m.replyToMessageId) {
+        const q = byId.get(m.replyToMessageId) ?? input.resolveMessage?.(m.replyToMessageId) ?? null;
+        if (q) {
+          chunk = `> 引用 ${senderName(q, roster)}: ${oneLine(q.content, 120)}\n\n${chunk}`;
+        }
+      }
+      const atts = m.metadata?.attachments;
+      if (Array.isArray(atts) && atts.length) {
+        const attLines = atts.map((a) => `[附件: ${a.name} (${a.path})]`).join('\n');
+        chunk = chunk ? `${chunk}\n\n${attLines}` : attLines;
+      }
+      if (chunk.trim()) rawBlocks.push(chunk.trim());
+    }
+    return {
+      prompt: rawBlocks.join('\n\n') || '',
+      uptoSeq,
+      resetSession,
+      freshSession,
+      includedCount: shown.length,
+      truncated,
+      blockedByStreaming
+    };
+  }
+
+  // 3) Header.
   const lines: string[] = [];
   const ws = group.workspacePath?.trim() ? group.workspacePath.trim() : '未绑定';
   if (isDirect) {

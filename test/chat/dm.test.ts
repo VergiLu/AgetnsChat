@@ -286,7 +286,7 @@ describe('ChatOrchestrator direct chat & group <dm-user> routing', () => {
       providerId: CliProviderId;
       prompt: string;
       sessionId: string | null;
-      sandboxMode: 'read-only' | 'workspace-write';
+      sandboxMode: AdapterRunOptions['sandboxMode'];
       extraEnv?: Record<string, string>;
     }> = [];
     const callCounters: Record<CliProviderId, number> = { agy: 0, codex: 0, dsh: 0 };

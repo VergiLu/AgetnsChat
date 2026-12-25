@@ -12,6 +12,8 @@ import type {
   DmBridgeInfo,
   FolderInspectionResult,
   GroupWithDetails,
+  HarnessServerStatus,
+  HarnessSessionEntry,
   MessageAttachment,
   MessageRecord,
   RegistryScanReport,
@@ -22,7 +24,7 @@ import type {
 } from '@shared/types';
 import { truncatePreview } from '../utils/format';
 
-export type NavTab = 'chats' | 'agents' | 'diagnostics' | 'settings';
+export type NavTab = 'chats' | 'harness' | 'agents' | 'diagnostics' | 'settings';
 export type RightPanelTab = 'quota' | 'info';
 
 export interface ToastAction {
@@ -53,6 +55,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   quotaPanelOpen: true,
   allowAgentGroupDm: true,
   enableLocalDmBridge: true,
+  dshNativePassthrough: true,
   customAgentFolders: [],
   initialRegistryScanCompleted: false
 };
@@ -118,6 +121,10 @@ interface AppState {
   folderVerifyResult: FolderInspectionResult | null;
   folderVerifyTargetProvider: CliProviderId | null;
 
+  harnessStatus: HarnessServerStatus;
+  harnessSessions: HarnessSessionEntry[];
+  harnessSessionsLoading: boolean;
+
   agents: AgentRecord[];
   groups: GroupWithDetails[];
   activeGroupId: string | null;
@@ -174,7 +181,7 @@ interface AppState {
   updateGroupMember: (
     groupId: string,
     agentId: string,
-    patch: { allowWrite?: boolean; sortOrder?: number }
+    patch: { allowWrite?: boolean; sortOrder?: number; externalSessionId?: string | null }
   ) => Promise<void>;
   resetSessions: (groupId: string) => Promise<void>;
   sendMessage: (groupId: string, content: string) => Promise<void>;
@@ -224,6 +231,13 @@ interface AppState {
   removeCustomFolder: (folderPath: string) => Promise<void>;
   closeFolderVerifyModal: () => void;
 
+  // DeepSeek Harness Workbench & Sessions
+  startHarness: (options?: { syncPlugins?: boolean }) => Promise<HarnessServerStatus | null>;
+  stopHarness: () => Promise<HarnessServerStatus | null>;
+  restartHarness: (options?: { syncPlugins?: boolean }) => Promise<HarnessServerStatus | null>;
+  openHarnessTab: () => void;
+  loadHarnessSessions: (workspacePath?: string | null) => Promise<HarnessSessionEntry[]>;
+
   // Native Dialogs
   pickDirectory: (defaultPath?: string) => Promise<string | null>;
   pickFiles: (options?: {
@@ -254,6 +268,22 @@ export const useAppStore = create<AppState>((set, get) => ({
   folderVerifyLoading: false,
   folderVerifyResult: null,
   folderVerifyTargetProvider: null,
+
+  harnessStatus: {
+    state: 'stopped',
+    url: null,
+    port: null,
+    version: null,
+    profileName: 'web',
+    syncedPlugins: [],
+    headlessPlugins: [],
+    desktopModel: null,
+    desktopReasoningEffort: null,
+    startedAt: null,
+    error: null
+  },
+  harnessSessions: [],
+  harnessSessionsLoading: false,
 
   agents: [],
   groups: [],
@@ -297,16 +327,25 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
 
     try {
-      const [rawSettings, providers, agents, groups, activeRuns, bridgeInfo, registryScan] =
-        await Promise.all([
-          api.app.getSettings().catch(() => DEFAULT_SETTINGS),
-          api.cli.listProviders().catch(() => []),
-          api.agents.list().catch(() => []),
-          api.groups.list().catch(() => []),
-          api.chat.getActiveRuns().catch(() => ({} as Record<string, string[]>)),
-          api.dm?.getBridgeInfo().catch(() => null) ?? Promise.resolve(null),
-          api.cli?.getRegistryScan?.().catch(() => null) ?? Promise.resolve(null)
-        ]);
+      const [
+        rawSettings,
+        providers,
+        agents,
+        groups,
+        activeRuns,
+        bridgeInfo,
+        registryScan,
+        harnessStatus
+      ] = await Promise.all([
+        api.app.getSettings().catch(() => DEFAULT_SETTINGS),
+        api.cli.listProviders().catch(() => []),
+        api.agents.list().catch(() => []),
+        api.groups.list().catch(() => []),
+        api.chat.getActiveRuns().catch(() => ({} as Record<string, string[]>)),
+        api.dm?.getBridgeInfo().catch(() => null) ?? Promise.resolve(null),
+        api.cli?.getRegistryScan?.().catch(() => null) ?? Promise.resolve(null),
+        api.harness?.getStatus?.().catch(() => null) ?? Promise.resolve(null)
+      ]);
 
       const settings: AppSettings = {
         ...DEFAULT_SETTINGS,
@@ -353,6 +392,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           providers: nextProviders,
           cliCheckingAll: nextCliCheckingAll,
           registryScanReport: nextRegistryReport,
+          ...(harnessStatus ? { harnessStatus } : {}),
           agents,
           groups: mergedGroups,
           activeGroupId: resolvedGroupId
@@ -420,6 +460,11 @@ export const useAppStore = create<AppState>((set, get) => ({
             initialRegistryScanCompleted: true
           }
         }));
+        break;
+      }
+
+      case 'harness.status_updated': {
+        set({ harnessStatus: event.status });
         break;
       }
 
@@ -1447,6 +1492,79 @@ export const useAppStore = create<AppState>((set, get) => ({
       folderVerifyOpen: false,
       folderVerifyLoading: false
     }),
+
+  startHarness: async (options) => {
+    const api = getBridge();
+    if (!api?.harness) return null;
+    try {
+      const status = await api.harness.start(options);
+      set({ harnessStatus: status });
+      return status;
+    } catch (err) {
+      get().pushToast(
+        'error',
+        `启动 Harness 失败: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return null;
+    }
+  },
+
+  stopHarness: async () => {
+    const api = getBridge();
+    if (!api?.harness) return null;
+    try {
+      const status = await api.harness.stop();
+      set({ harnessStatus: status });
+      return status;
+    } catch (err) {
+      get().pushToast(
+        'error',
+        `停止 Harness 失败: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return null;
+    }
+  },
+
+  restartHarness: async (options) => {
+    const api = getBridge();
+    if (!api?.harness) return null;
+    try {
+      const status = await api.harness.restart(options);
+      set({ harnessStatus: status });
+      if (status.state === 'running') {
+        get().pushToast('success', '已重新同步插件并重启 Harness 工作台');
+      }
+      return status;
+    } catch (err) {
+      get().pushToast(
+        'error',
+        `重启 Harness 失败: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return null;
+    }
+  },
+
+  openHarnessTab: () => {
+    set({ activeTab: 'harness' });
+    const st = get().harnessStatus.state;
+    if (st === 'stopped' || st === 'error') {
+      void get().startHarness({ syncPlugins: true });
+    }
+  },
+
+  loadHarnessSessions: async (workspacePath) => {
+    const api = getBridge();
+    if (!api?.harness) return [];
+    set({ harnessSessionsLoading: true });
+    try {
+      const sessions = await api.harness.listSessions(workspacePath ?? null);
+      set({ harnessSessions: sessions, harnessSessionsLoading: false });
+      return sessions;
+    } catch {
+      set({ harnessSessionsLoading: false });
+      return [];
+    }
+  },
 
   pickDirectory: async (defaultPath) => {
     const api = getBridge();

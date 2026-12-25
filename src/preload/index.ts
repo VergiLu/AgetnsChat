@@ -70,6 +70,16 @@ const api: WindowAgentChatAPI = {
     sendTest: (agentId, content) => ipcRenderer.invoke(IPC_CHANNELS.DM_SEND_TEST, agentId, content)
   },
 
+  harness: {
+    getStatus: () => ipcRenderer.invoke(IPC_CHANNELS.HARNESS_GET_STATUS),
+    start: (options) => ipcRenderer.invoke(IPC_CHANNELS.HARNESS_START, options),
+    stop: () => ipcRenderer.invoke(IPC_CHANNELS.HARNESS_STOP),
+    restart: (options) => ipcRenderer.invoke(IPC_CHANNELS.HARNESS_RESTART, options),
+    listSessions: (workspacePath) =>
+      ipcRenderer.invoke(IPC_CHANNELS.HARNESS_LIST_SESSIONS, workspacePath),
+    syncProfiles: () => ipcRenderer.invoke(IPC_CHANNELS.HARNESS_SYNC_PROFILES)
+  },
+
   chat: {
     listMessages: (groupId, options) =>
       ipcRenderer.invoke(IPC_CHANNELS.CHAT_LIST_MESSAGES, groupId, options),

@@ -28,7 +28,7 @@ interface RecordedCall {
   providerId: CliProviderId;
   prompt: string;
   sessionId: string | null;
-  sandboxMode: 'read-only' | 'workspace-write';
+  sandboxMode: AdapterRunOptions['sandboxMode'];
   workspacePath: string | null;
   startedAt: number;
   endedAt?: number;

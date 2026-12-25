@@ -319,6 +319,7 @@ describe('Windows Registry Scanner', () => {
       quotaPanelOpen: true,
       allowAgentGroupDm: true,
       enableLocalDmBridge: true,
+      dshNativePassthrough: true,
       customAgentFolders: [],
       initialRegistryScanCompleted: false
     };

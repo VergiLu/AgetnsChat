@@ -12,7 +12,31 @@ export type AgyServerStatus = 'active' | 'inactive' | 'unknown';
 
 export type ChatMode = 'mention' | 'auto_discuss' | 'round_robin' | 'pipeline';
 
-export type SandboxMode = 'read-only' | 'workspace-write';
+export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+
+export type HarnessStatusState = 'stopped' | 'starting' | 'running' | 'error';
+
+export interface HarnessServerStatus {
+  state: HarnessStatusState;
+  url: string | null;
+  port: number | null;
+  version: string | null;
+  profileName: string;
+  syncedPlugins: string[];
+  headlessPlugins: string[];
+  desktopModel: string | null;
+  desktopReasoningEffort: string | null;
+  startedAt: string | null;
+  error: string | null;
+}
+
+export interface HarnessSessionEntry {
+  sessionId: string;
+  workspacePath: string | null;
+  workspaceLabel: string;
+  updatedAt: string;
+  title?: string | null;
+}
 
 export type MessageSenderType = 'user' | 'agent' | 'system';
 
@@ -353,6 +377,7 @@ export interface AppSettings {
   quotaPanelOpen: boolean;
   allowAgentGroupDm: boolean;
   enableLocalDmBridge: boolean;
+  dshNativePassthrough: boolean;
   customAgentFolders: string[];
   initialRegistryScanCompleted: boolean;
 }
@@ -369,6 +394,8 @@ export interface AdapterRunOptions {
   sessionId?: string | null;
   model?: string | null;
   reasoningEffort?: string | null;
+  cliVersion?: string | null;
+  attachments?: MessageAttachment[];
   extraEnv?: Record<string, string>;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -438,6 +465,10 @@ export type AppStreamEvent =
   | {
       type: 'cli.registry_scan_updated';
       report: RegistryScanReport;
+    }
+  | {
+      type: 'harness.status_updated';
+      status: HarnessServerStatus;
     }
   | {
       type: 'message.created';
@@ -533,6 +564,13 @@ export const IPC_CHANNELS = {
   DM_GET_BRIDGE_INFO: 'dm:get-bridge-info',
   DM_SEND_TEST: 'dm:send-test',
 
+  HARNESS_GET_STATUS: 'harness:get-status',
+  HARNESS_START: 'harness:start',
+  HARNESS_STOP: 'harness:stop',
+  HARNESS_RESTART: 'harness:restart',
+  HARNESS_LIST_SESSIONS: 'harness:list-sessions',
+  HARNESS_SYNC_PROFILES: 'harness:sync-profiles',
+
   CHAT_LIST_MESSAGES: 'chat:list-messages',
   CHAT_SEND_MESSAGE: 'chat:send-message',
   CHAT_CONTINUE_DISCUSSION: 'chat:continue-discussion',
@@ -608,7 +646,7 @@ export interface WindowAgentChatAPI {
     updateMember(
       groupId: string,
       agentId: string,
-      patch: { allowWrite?: boolean; sortOrder?: number }
+      patch: { allowWrite?: boolean; sortOrder?: number; externalSessionId?: string | null }
     ): Promise<GroupWithDetails>;
     resetSessions(groupId: string): Promise<{ ok: boolean; dividerMessage: MessageRecord }>;
   };
@@ -616,6 +654,20 @@ export interface WindowAgentChatAPI {
   dm: {
     getBridgeInfo(): Promise<DmBridgeInfo>;
     sendTest(agentId: string, content?: string): Promise<MessageRecord>;
+  };
+
+  harness: {
+    getStatus(): Promise<HarnessServerStatus>;
+    start(options?: { syncPlugins?: boolean }): Promise<HarnessServerStatus>;
+    stop(): Promise<HarnessServerStatus>;
+    restart(options?: { syncPlugins?: boolean }): Promise<HarnessServerStatus>;
+    listSessions(workspacePath?: string | null): Promise<HarnessSessionEntry[]>;
+    syncProfiles(): Promise<{
+      webProfile: string;
+      headlessProfile: string;
+      webPlugins: string[];
+      headlessPlugins: string[];
+    }>;
   };
 
   chat: {

@@ -68,6 +68,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   quotaPanelOpen: true,
   allowAgentGroupDm: true,
   enableLocalDmBridge: true,
+  dshNativePassthrough: true,
   customAgentFolders: [],
   initialRegistryScanCompleted: false
 };
@@ -1685,6 +1686,10 @@ function normalizeSettings(partial: Partial<AppSettings> | undefined): AppSettin
   };
   return {
     ...merged,
+    dshNativePassthrough:
+      partial?.dshNativePassthrough !== undefined
+        ? Boolean(partial.dshNativePassthrough)
+        : DEFAULT_APP_SETTINGS.dshNativePassthrough,
     customAgentFolders: normalizeCustomFolders(merged.customAgentFolders),
     initialRegistryScanCompleted: Boolean(merged.initialRegistryScanCompleted)
   };

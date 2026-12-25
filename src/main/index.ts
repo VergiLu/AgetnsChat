@@ -13,7 +13,12 @@ import {
 } from 'electron';
 import { IPC_CHANNELS, type AppStreamEvent } from '../shared/types';
 import { ChatOrchestrator } from './chat/index';
-import { CliManager, getInstallerScanSnapshotPath, QuotaPoller } from './cli/index';
+import {
+  CliManager,
+  HarnessWebManager,
+  getInstallerScanSnapshotPath,
+  QuotaPoller
+} from './cli/index';
 import { AppStore } from './db/store';
 import { DmBridgeServer, resolveDmCliScriptPath } from './dm/bridge-server';
 import { DirectMessageService } from './dm/dm-service';
@@ -27,6 +32,7 @@ let orchestrator: ChatOrchestrator | null = null;
 let dmService: DirectMessageService | null = null;
 let dmBridge: DmBridgeServer | null = null;
 let quotaPoller: QuotaPoller | null = null;
+let harnessManager: HarnessWebManager | null = null;
 let activeGroupId: string | null = 'group-default';
 let isQuitting = false;
 
@@ -153,7 +159,22 @@ function createWindow(appIcon: NativeImage): BrowserWindow {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
+      webviewTag: true,
       spellcheck: false
+    }
+  });
+
+  // Strictly restrict embedded <webview> to the locally spawned DeepSeek Harness loopback origin
+  win.webContents.on('will-attach-webview', (event, webPreferences, params) => {
+    delete webPreferences.preload;
+    webPreferences.nodeIntegration = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.sandbox = true;
+
+    const allowedOrigin = harnessManager?.getAllowedOrigin();
+    const src = String(params.src || '');
+    if (!allowedOrigin || !src.startsWith(`${allowedOrigin}/`)) {
+      event.preventDefault();
     }
   });
 
@@ -502,6 +523,12 @@ app.whenReady().then(() => {
     onError: () => {}
   });
 
+  harnessManager = new HarnessWebManager({
+    getDshProvider: () => cliManager?.getProvider('dsh') ?? null,
+    ensureDshChecked: () => (cliManager ? cliManager.checkOne('dsh') : Promise.resolve(null)),
+    emit: broadcastEvent
+  });
+
   registerIpcHandlers({
     store,
     cliManager,
@@ -509,6 +536,7 @@ app.whenReady().then(() => {
     dmService,
     dmBridge,
     quotaPoller,
+    harnessManager,
     setActiveGroupId: (gid) => {
       activeGroupId = gid;
     },
@@ -601,6 +629,11 @@ app.on('before-quit', () => {
   }
   try {
     void dmBridge?.stop().catch(() => {});
+  } catch {
+    // ignore
+  }
+  try {
+    void harnessManager?.stop().catch(() => {});
   } catch {
     // ignore
   }

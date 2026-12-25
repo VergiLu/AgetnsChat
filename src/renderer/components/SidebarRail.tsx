@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   MessageSquare,
+  Sparkles,
   Users,
   Cpu,
   Settings,
@@ -10,7 +11,7 @@ import {
 import appIconUrl from '../assets/app-icon.svg';
 import { useAppStore, type NavTab } from '../store/useAppStore';
 
-const PRIMARY_TABS: NavTab[] = ['chats', 'agents', 'diagnostics'];
+const PRIMARY_TABS: NavTab[] = ['chats', 'harness', 'agents', 'diagnostics'];
 
 export const SidebarRail: React.FC = () => {
   const activeTab = useAppStore((s) => s.activeTab);
@@ -20,6 +21,7 @@ export const SidebarRail: React.FC = () => {
   const providers = useAppStore((s) => s.providers);
   const groups = useAppStore((s) => s.groups);
   const cliCheckingAll = useAppStore((s) => s.cliCheckingAll);
+  const harnessState = useAppStore((s) => s.harnessStatus.state);
 
   const enabledProviders = providers.filter((p) => p.enabled);
   const readyCount = enabledProviders.filter((p) => p.status === 'ready').length;
@@ -50,6 +52,28 @@ export const SidebarRail: React.FC = () => {
           </span>
         ) : activeRunCount > 0 ? (
           <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#07C160] ring-2 ring-[var(--wx-rail-bg)] animate-pulse" />
+        ) : null
+    },
+    {
+      id: 'harness',
+      label: 'DeepSeek Harness 工作台',
+      icon: Sparkles,
+      badge:
+        harnessState === 'running' ? (
+          <span
+            className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#07C160] ring-2 ring-[var(--wx-rail-bg)]"
+            title="Harness 工作台运行中"
+          />
+        ) : harnessState === 'starting' ? (
+          <span
+            className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-sky-400 ring-2 ring-[var(--wx-rail-bg)] animate-pulse"
+            title="Harness 启动中"
+          />
+        ) : harnessState === 'error' ? (
+          <span
+            className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#FA5151] ring-2 ring-[var(--wx-rail-bg)]"
+            title="Harness 启动异常"
+          />
         ) : null
     },
     {

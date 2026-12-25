@@ -71,6 +71,16 @@ import {
   type QuotaPollerOptions
 } from './quota';
 import {
+  AGENTSCHAT_HEADLESS_PROFILE,
+  AGENTSCHAT_WEB_PROFILE,
+  HarnessWebManager,
+  decodeDshWorkspaceSlug,
+  listHarnessSessions,
+  syncHarnessProfiles,
+  type HarnessWebManagerDeps,
+  type SyncedHarnessProfiles
+} from './harness-service';
+import {
   LineSplitter,
   killProcessTree,
   resolveSpawnSpec,
@@ -96,12 +106,15 @@ import {
 } from './registry-scanner';
 
 export {
+  AGENTSCHAT_HEADLESS_PROFILE,
+  AGENTSCHAT_WEB_PROFILE,
   AdapterError,
   AgyStreamParser,
   CodexStreamParser,
   DEFAULT_FOLDER_MAX_DEPTH,
   DEFAULT_FOLDER_MAX_DIRS,
   DshStreamParser,
+  HarnessWebManager,
   LineSplitter,
   PROVIDER_DISPLAY_NAMES,
   QuotaPoller,
@@ -111,6 +124,7 @@ export {
   buildDshArgs,
   buildRegistryScanReport,
   codexAdapter,
+  decodeDshWorkspaceSlug,
   discoverAllProviders,
   discoverProvider,
   dshAdapter,
@@ -125,6 +139,7 @@ export {
   inspectDshCredentialMetadata,
   inspectProviderHealth,
   killProcessTree,
+  listHarnessSessions,
   parseAgyModels,
   parseAgyServerStatus,
   parseAgyUsage,
@@ -141,6 +156,7 @@ export {
   runRawRegistryScan,
   scanWindowsRegistry,
   stripAnsi,
+  syncHarnessProfiles,
   toggleAgyServer
 };
 
@@ -152,6 +168,7 @@ export type {
   FolderInspectionResult,
   FolderInspectorDeps,
   FolderVerifiedAgentMatch,
+  HarnessWebManagerDeps,
   HealthInspectorDeps,
   InspectFolderOptions,
   LoginCommandInfo,
@@ -170,7 +187,8 @@ export type {
   RegistrySourceKind,
   RunProcessOptions,
   RunProcessResult,
-  SpawnSpec
+  SpawnSpec,
+  SyncedHarnessProfiles
 };
 
 export function getAdapter(providerId: CliProviderId): CliAdapter {

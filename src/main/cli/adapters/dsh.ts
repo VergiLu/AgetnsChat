@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import type { SandboxMode } from '../../../shared/types';
+import { syncHarnessProfiles } from '../harness-service';
 import { resolveSpawnSpec, runProcess, stripAnsi } from '../process-runner';
 import {
   AdapterError,
@@ -21,6 +23,7 @@ export interface DshCredentialInspection {
   hasOfficialApiKeyRecord: boolean;
   desktopDefaultProvider: string | null;
   desktopDefaultModel: string | null;
+  desktopDefaultReasoningEffort?: string | null;
 }
 
 /**
@@ -54,17 +57,22 @@ export function inspectDshCredentialMetadata(
 
   let desktopDefaultProvider: string | null = null;
   let desktopDefaultModel: string | null = null;
+  let desktopDefaultReasoningEffort: string | null = null;
 
   try {
     const desktopPatch = join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml');
     if (existsSync(desktopPatch)) {
       const patchText = readFileSync(desktopPatch, 'utf8');
-      const sectionMatch = /id:\s*agent-default-model[\s\S]*?(?=\n-\s+id:|$)/.exec(patchText);
+      const sectionMatch = /id:\s*agent-default-model[\s\S]*?(?=\r?\n-\s+id:|$)/.exec(patchText);
       if (sectionMatch) {
         const providerMatch = /^\s*provider:\s*['"]?([a-zA-Z0-9._-]+)['"]?/m.exec(sectionMatch[0]);
         const modelMatch = /^\s*model:\s*['"]?([a-zA-Z0-9._-]+)['"]?/m.exec(sectionMatch[0]);
+        const effortMatch = /^\s*reasoningEffort:\s*['"]?([a-zA-Z0-9._-]+)['"]?/m.exec(
+          sectionMatch[0]
+        );
         desktopDefaultProvider = providerMatch ? providerMatch[1] : null;
         desktopDefaultModel = modelMatch ? modelMatch[1] : null;
+        desktopDefaultReasoningEffort = effortMatch ? effortMatch[1] : null;
       }
     }
   } catch {
@@ -77,7 +85,8 @@ export function inspectDshCredentialMetadata(
     hasAccountPlatformToken,
     hasOfficialApiKeyRecord,
     desktopDefaultProvider,
-    desktopDefaultModel
+    desktopDefaultModel,
+    desktopDefaultReasoningEffort
   };
 }
 
@@ -108,9 +117,26 @@ export function resolveDshPatchConfig(
       : meta.desktopDefaultProvider || 'deepseek-official';
 
   const model = options.model?.trim() || meta.desktopDefaultModel || 'deepseek-flash';
-  const reasoningEffort = options.reasoningEffort?.trim() || undefined;
+  const reasoningEffort =
+    options.reasoningEffort?.trim() || meta.desktopDefaultReasoningEffort?.trim() || undefined;
 
   return { provider, model, reasoningEffort };
+}
+
+export function supportsDshV03Flags(cliVersion?: string | null): boolean {
+  if (!cliVersion) return false;
+  const m = /(\d+)\.(\d+)/.exec(cliVersion);
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  return major > 0 || minor >= 3;
+}
+
+export interface BuildDshArgsExtra {
+  profile?: string;
+  sandboxMode?: SandboxMode;
+  cliVersion?: string | null;
+  addDirs?: string[];
 }
 
 export function formatDshPatchYaml(config: DshPatchConfig): string {
@@ -129,15 +155,31 @@ export function formatDshPatchYaml(config: DshPatchConfig): string {
 
 export function buildDshArgs(
   options: Pick<AdapterRunOptions, 'sessionId'>,
-  patchFilePath: string | null = null
+  patchFilePath: string | null = null,
+  extra: BuildDshArgsExtra = {}
 ): string[] {
-  const args: string[] = ['--profile', 'headless'];
+  const profile = extra.profile?.trim() || 'headless';
+  const args: string[] = ['--profile', profile];
   if (patchFilePath) {
     args.push('--patch', patchFilePath);
   }
   args.push('--json');
   if (options.sessionId) {
     args.push('--session-id', options.sessionId);
+  }
+  if (supportsDshV03Flags(extra.cliVersion)) {
+    const preset: SandboxMode = extra.sandboxMode ?? 'read-only';
+    args.push('--permission-mode', preset);
+    args.push('--approval-policy', 'never');
+    if (preset === 'workspace-write' && Array.isArray(extra.addDirs)) {
+      const seen = new Set<string>();
+      for (const dir of extra.addDirs) {
+        const cleaned = dir?.trim();
+        if (!cleaned || seen.has(cleaned.toLowerCase())) continue;
+        seen.add(cleaned.toLowerCase());
+        args.push('--add-dir', cleaned);
+      }
+    }
   }
   args.push('-');
   return args;
@@ -317,9 +359,51 @@ export const dshAdapter: CliAdapter = {
     }
 
     try {
-      const cliArgs = buildDshArgs(options, patchFilePath);
-      const permissionMode =
-        options.sandboxMode === 'workspace-write' ? 'workspace-write' : 'read-only';
+      const isV03 = supportsDshV03Flags(options.cliVersion);
+      let effectiveProfile = 'headless';
+      if (isV03) {
+        try {
+          const synced = syncHarnessProfiles();
+          effectiveProfile = synced.headlessProfile || 'headless';
+        } catch {
+          effectiveProfile = 'headless';
+        }
+      }
+
+      const permissionMode: SandboxMode =
+        options.sandboxMode === 'danger-full-access'
+          ? 'danger-full-access'
+          : options.sandboxMode === 'workspace-write'
+            ? 'workspace-write'
+            : 'read-only';
+
+      const addDirs: string[] = [];
+      const wsLower = options.workspacePath?.trim().toLowerCase() ?? '';
+      if (Array.isArray(options.attachments)) {
+        for (const att of options.attachments) {
+          if (!att?.path) continue;
+          const parent = dirname(att.path);
+          if (parent && existsSync(parent) && (!wsLower || !parent.toLowerCase().startsWith(wsLower))) {
+            addDirs.push(parent);
+          }
+        }
+      }
+
+      let promptText = options.prompt;
+      if (Array.isArray(options.attachments) && options.attachments.length > 0) {
+        const missingAtts = options.attachments.filter((a) => a.path && !promptText.includes(a.path));
+        if (missingAtts.length > 0) {
+          const attLines = missingAtts.map((a) => `[附件: ${a.name} (${a.path})]`).join('\n');
+          promptText = `${promptText}${promptText ? '\n\n' : ''}${attLines}`;
+        }
+      }
+
+      const cliArgs = buildDshArgs(options, patchFilePath, {
+        profile: effectiveProfile,
+        sandboxMode: permissionMode,
+        cliVersion: options.cliVersion,
+        addDirs
+      });
       const spec = resolveSpawnSpec(options.runtime, cliArgs, {
         ...(options.extraEnv ?? {}),
         DSH_PERMISSION_MODE: permissionMode
@@ -332,7 +416,7 @@ export const dshAdapter: CliAdapter = {
         cwd: options.workspacePath,
         env: spec.env,
         shell: spec.shell,
-        stdinText: options.prompt,
+        stdinText: promptText,
         timeoutMs: options.timeoutMs ?? 120_000,
         signal: options.signal,
         onStdoutLine: (line) => parser.feedLine(line),

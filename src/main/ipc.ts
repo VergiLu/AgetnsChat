@@ -15,7 +15,12 @@ import {
   type UpdateGroupInput
 } from '../shared/types';
 import type { ChatOrchestrator } from './chat/index';
-import type { CliManager, QuotaPoller } from './cli/index';
+import {
+  listHarnessSessions,
+  type CliManager,
+  type HarnessWebManager,
+  type QuotaPoller
+} from './cli/index';
 import type { AppStore } from './db/store';
 import type { DmBridgeServer } from './dm/bridge-server';
 import type { DirectMessageService } from './dm/dm-service';
@@ -27,6 +32,7 @@ export interface IpcDependencies {
   dmService: DirectMessageService;
   dmBridge: DmBridgeServer;
   quotaPoller: QuotaPoller;
+  harnessManager?: HarnessWebManager;
   setActiveGroupId: (groupId: string | null) => void;
   getMainWindow: () => BrowserWindow | null;
   emit: (event: AppStreamEvent) => void;
@@ -47,6 +53,7 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
     dmService,
     dmBridge,
     quotaPoller,
+    harnessManager,
     setActiveGroupId,
     getMainWindow,
     emit
@@ -455,7 +462,7 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
       _event,
       groupId: string,
       agentId: string,
-      patch: { allowWrite?: boolean; sortOrder?: number }
+      patch: { allowWrite?: boolean; sortOrder?: number; externalSessionId?: string | null }
     ) => {
       const updated = store.updateGroupMember(groupId, agentId, patch);
       if (!updated) {
@@ -502,6 +509,73 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
       return res.message;
     }
   );
+
+  // ==========================================================================
+  // DeepSeek Harness Embedded Workbench & Session Sync
+  // ==========================================================================
+
+  ipcMain.handle(IPC_CHANNELS.HARNESS_GET_STATUS, () => {
+    if (!harnessManager) {
+      return {
+        state: 'stopped',
+        url: null,
+        port: null,
+        version: null,
+        profileName: 'web',
+        syncedPlugins: [],
+        headlessPlugins: [],
+        desktopModel: null,
+        desktopReasoningEffort: null,
+        startedAt: null,
+        error: null
+      };
+    }
+    return harnessManager.getStatus();
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.HARNESS_START,
+    async (_event, options?: { syncPlugins?: boolean }) => {
+      if (!harnessManager) {
+        throw new Error('HarnessWebManager 未初始化');
+      }
+      return harnessManager.start(options);
+    }
+  );
+
+  ipcMain.handle(IPC_CHANNELS.HARNESS_STOP, async () => {
+    if (!harnessManager) {
+      throw new Error('HarnessWebManager 未初始化');
+    }
+    return harnessManager.stop();
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.HARNESS_RESTART,
+    async (_event, options?: { syncPlugins?: boolean }) => {
+      if (!harnessManager) {
+        throw new Error('HarnessWebManager 未初始化');
+      }
+      return harnessManager.restart(options);
+    }
+  );
+
+  ipcMain.handle(IPC_CHANNELS.HARNESS_LIST_SESSIONS, (_event, workspacePath?: string | null) => {
+    return listHarnessSessions(workspacePath ?? null);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.HARNESS_SYNC_PROFILES, () => {
+    if (!harnessManager) {
+      throw new Error('HarnessWebManager 未初始化');
+    }
+    const synced = harnessManager.syncProfiles();
+    return {
+      webProfile: synced.webProfile,
+      headlessProfile: synced.headlessProfile,
+      webPlugins: synced.webPlugins,
+      headlessPlugins: synced.headlessPlugins
+    };
+  });
 
   // ==========================================================================
   // Chat Messages & Orchestration

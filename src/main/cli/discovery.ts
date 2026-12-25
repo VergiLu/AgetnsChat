@@ -261,8 +261,20 @@ function getKnownDirCandidates(
   }
 
   // dsh (DeepSeek Harness — frequently NOT in PATH)
+  // Prefer official installed DeepSeek Harness (typically newest 0.3.x+) before sibling workspace folders.
   const results: string[] = [];
   const dshSubPath = join('resources', 'runtime', 'cli', 'bin', 'dsh.cmd');
+
+  if (env.DSH_HOME) {
+    results.push(join(env.DSH_HOME, dshSubPath));
+  }
+
+  results.push(
+    join(localAppData, 'Programs', 'DeepSeek Harness', dshSubPath),
+    join(programFiles, 'DeepSeek Harness', dshSubPath),
+    join(programFilesX86, 'DeepSeek Harness', dshSubPath),
+    join(home, 'DeepSeek Harness', dshSubPath)
+  );
 
   // Sibling and parent workspace scan (e.g. D:\Agents\AgentsChat -> D:\Agents\DSH\...)
   const workspaceParents = new Set<string>([
@@ -278,17 +290,6 @@ function getKnownDirCandidates(
       results.push(join(sibling, dshSubPath));
     }
   }
-
-  if (env.DSH_HOME) {
-    results.push(join(env.DSH_HOME, dshSubPath));
-  }
-
-  results.push(
-    join(localAppData, 'Programs', 'DeepSeek Harness', dshSubPath),
-    join(programFiles, 'DeepSeek Harness', dshSubPath),
-    join(programFilesX86, 'DeepSeek Harness', dshSubPath),
-    join(home, 'DeepSeek Harness', dshSubPath)
-  );
 
   return results;
 }

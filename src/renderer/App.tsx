@@ -1,10 +1,11 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { X, CheckCircle2, AlertTriangle, Info, XCircle } from 'lucide-react';
 import { useAppStore } from './store/useAppStore';
 import { SidebarRail } from './components/SidebarRail';
 import { CliStartupBanner } from './components/CliStartupBanner';
 import { GroupList } from './components/GroupList';
 import { ChatArea } from './components/ChatArea';
+import { HarnessWorkbench } from './components/HarnessWorkbench';
 import { CliDiagnostics } from './components/CliDiagnostics';
 import { AgentDirectory } from './components/AgentDirectory';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -14,9 +15,17 @@ import { FolderVerifyModal } from './components/FolderVerifyModal';
 
 export const App: React.FC = () => {
   const activeTab = useAppStore((s) => s.activeTab);
+  const harnessState = useAppStore((s) => s.harnessStatus.state);
   const initialize = useAppStore((s) => s.initialize);
   const toasts = useAppStore((s) => s.toasts);
   const dismissToast = useAppStore((s) => s.dismissToast);
+  const [harnessMounted, setHarnessMounted] = useState(false);
+
+  useEffect(() => {
+    if (activeTab === 'harness' || harnessState === 'running' || harnessState === 'starting') {
+      setHarnessMounted(true);
+    }
+  }, [activeTab, harnessState]);
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -43,20 +52,34 @@ export const App: React.FC = () => {
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <CliStartupBanner />
 
-        <div key={activeTab} className="wx-view-enter flex min-h-0 flex-1 overflow-hidden">
-          {activeTab === 'chats' && (
-            <>
-              <GroupList />
-              <ChatArea />
-            </>
-          )}
+        {harnessMounted && (
+          <div
+            className={
+              activeTab === 'harness'
+                ? 'wx-view-enter flex min-h-0 flex-1 overflow-hidden'
+                : 'hidden'
+            }
+          >
+            <HarnessWorkbench />
+          </div>
+        )}
 
-          {activeTab === 'agents' && <AgentDirectory />}
+        {activeTab !== 'harness' && (
+          <div key={activeTab} className="wx-view-enter flex min-h-0 flex-1 overflow-hidden">
+            {activeTab === 'chats' && (
+              <>
+                <GroupList />
+                <ChatArea />
+              </>
+            )}
 
-          {activeTab === 'diagnostics' && <CliDiagnostics />}
+            {activeTab === 'agents' && <AgentDirectory />}
 
-          {activeTab === 'settings' && <SettingsPanel />}
-        </div>
+            {activeTab === 'diagnostics' && <CliDiagnostics />}
+
+            {activeTab === 'settings' && <SettingsPanel />}
+          </div>
+        )}
       </div>
 
       {/* Modals */}
