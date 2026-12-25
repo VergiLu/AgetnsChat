@@ -44,6 +44,12 @@ export type MessageStatus = 'streaming' | 'done' | 'error' | 'aborted';
 
 export type ThemeMode = 'light' | 'dark';
 
+export type AppMode = 'group' | 'bridge';
+
+export type BridgeLayoutMode = 'split' | 'monitor_only' | 'harness_full';
+
+export type FileClickAction = 'reveal_in_explorer' | 'quick_preview' | 'open_default';
+
 export type ConversationKind = 'group' | 'direct';
 
 export type QuotaBucketKind = 'percentage' | 'balance';
@@ -286,8 +292,123 @@ export interface ToolEvent {
 export interface MessageAttachment {
   name: string;
   path: string;
-  kind: 'file' | 'image';
+  kind: 'file' | 'image' | 'folder';
   size?: number;
+  ext?: string;
+  mimeType?: string;
+  exists?: boolean;
+  previewDataUrl?: string;
+  source?: 'picker' | 'drop' | 'clipboard' | 'forward' | 'agent';
+}
+
+export interface ResolvedFileTarget {
+  rawText: string;
+  resolvedPath: string | null;
+  exists: boolean;
+  isDirectory: boolean;
+  size?: number | null;
+  ext?: string | null;
+  line?: number | null;
+  endLine?: number | null;
+}
+
+export interface FilePreviewResult {
+  ok: boolean;
+  path: string;
+  name: string;
+  kind: 'text' | 'image' | 'binary' | 'directory' | 'missing';
+  size: number;
+  ext: string;
+  content?: string;
+  totalLines?: number;
+  truncated?: boolean;
+  dataUrl?: string;
+  error?: string | null;
+}
+
+export interface WorkspaceTreeNode {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  size?: number;
+  ext?: string;
+  hasChildren?: boolean;
+}
+
+export interface ChatFileItem {
+  id: string;
+  groupId: string;
+  groupName: string;
+  messageId: string;
+  senderType: MessageSenderType;
+  senderId: string;
+  name: string;
+  path: string;
+  kind: 'file' | 'image' | 'folder';
+  ext: string;
+  size?: number | null;
+  exists: boolean;
+  source: 'attachment' | 'agent_mention';
+  createdAt: string;
+}
+
+export interface SearchMessageHit {
+  message: MessageRecord;
+  groupId: string;
+  groupName: string;
+  groupKind: ConversationKind;
+}
+
+export type BridgeRelayStatus =
+  | 'pending_approval'
+  | 'running'
+  | 'done'
+  | 'error'
+  | 'aborted'
+  | 'rejected';
+
+export interface BridgeRelayRecord {
+  id: string;
+  sessionKey: string;
+  fromAgent: string;
+  targetProvider: CliProviderId;
+  targetAgentId: string;
+  prompt: string;
+  responseText: string;
+  thinkingText: string;
+  toolEvents: ToolEvent[];
+  workspacePath: string | null;
+  sandboxMode: SandboxMode;
+  referencedFiles: string[];
+  status: BridgeRelayStatus;
+  latencyMs: number | null;
+  exitCode: number | null;
+  error: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface BridgeServerInfo {
+  running: boolean;
+  url: string | null;
+  port: number | null;
+  mcpScriptPath: string;
+  cliScriptPath: string;
+  globalDshRegistered: boolean;
+  activeCount: number;
+  pendingApprovalCount: number;
+}
+
+export interface BridgeAskInput {
+  targetProvider: CliProviderId;
+  targetAgentId?: string | null;
+  prompt: string;
+  sessionKey?: string;
+  workspacePath?: string | null;
+  sandboxMode?: SandboxMode;
+  files?: string[];
+  fromAgent?: string;
+  skipApproval?: boolean;
 }
 
 export interface MessageMetadata {
@@ -299,6 +420,7 @@ export interface MessageMetadata {
   sessionId?: string | null;
   commandSummary?: string | null;
   attachments?: MessageAttachment[];
+  referencedFiles?: string[];
   autoTurnIndex?: number;
   maxAutoTurns?: number;
   dmOrigin?: DmOriginMetadata | null;
@@ -380,6 +502,13 @@ export interface AppSettings {
   dshNativePassthrough: boolean;
   customAgentFolders: string[];
   initialRegistryScanCompleted: boolean;
+  appMode: AppMode;
+  bridgeLayout: BridgeLayoutMode;
+  fileClickAction: FileClickAction;
+  bridgeRequireApproval: boolean;
+  bridgeEnabledTargets: CliProviderId[];
+  bridgeAllowWriteTargets: CliProviderId[];
+  bridgeGlobalDshRegistered: boolean;
 }
 
 // ============================================================================
@@ -469,6 +598,26 @@ export type AppStreamEvent =
   | {
       type: 'harness.status_updated';
       status: HarnessServerStatus;
+    }
+  | {
+      type: 'bridge.relay_created';
+      relay: BridgeRelayRecord;
+    }
+  | {
+      type: 'bridge.relay_stream';
+      relayId: string;
+      deltaKind: 'text' | 'thinking' | 'tool';
+      text?: string;
+      replace?: boolean;
+      tool?: ToolEvent;
+    }
+  | {
+      type: 'bridge.relay_updated';
+      relay: BridgeRelayRecord;
+    }
+  | {
+      type: 'bridge.status_updated';
+      info: BridgeServerInfo;
     }
   | {
       type: 'message.created';
@@ -571,6 +720,28 @@ export const IPC_CHANNELS = {
   HARNESS_LIST_SESSIONS: 'harness:list-sessions',
   HARNESS_SYNC_PROFILES: 'harness:sync-profiles',
 
+  FILES_INSPECT_PATHS: 'files:inspect-paths',
+  FILES_RESOLVE_PATHS: 'files:resolve-paths',
+  FILES_REVEAL_IN_EXPLORER: 'files:reveal-in-explorer',
+  FILES_OPEN_FILE: 'files:open-file',
+  FILES_SAVE_AS: 'files:save-as',
+  FILES_SAVE_CLIPBOARD_IMAGE: 'files:save-clipboard-image',
+  FILES_READ_PREVIEW: 'files:read-preview',
+  FILES_LIST_DIR: 'files:list-dir',
+  FILES_LIST_CHAT_FILES: 'files:list-chat-files',
+  FILES_SEARCH_MESSAGES: 'files:search-messages',
+  FILES_FORWARD_FILES: 'files:forward-files',
+
+  BRIDGE_GET_INFO: 'bridge:get-info',
+  BRIDGE_LIST_RELAYS: 'bridge:list-relays',
+  BRIDGE_ASK: 'bridge:ask',
+  BRIDGE_APPROVE: 'bridge:approve',
+  BRIDGE_REJECT: 'bridge:reject',
+  BRIDGE_ABORT: 'bridge:abort',
+  BRIDGE_STOP_ALL: 'bridge:stop-all',
+  BRIDGE_CLEAR_RELAYS: 'bridge:clear-relays',
+  BRIDGE_SET_GLOBAL_DSH_REGISTERED: 'bridge:set-global-dsh-registered',
+
   CHAT_LIST_MESSAGES: 'chat:list-messages',
   CHAT_SEND_MESSAGE: 'chat:send-message',
   CHAT_CONTINUE_DISCUSSION: 'chat:continue-discussion',
@@ -667,6 +838,68 @@ export interface WindowAgentChatAPI {
       headlessProfile: string;
       webPlugins: string[];
       headlessPlugins: string[];
+    }>;
+  };
+
+  files: {
+    getPathForFile(file: File): string;
+    inspectPaths(paths: string[]): Promise<MessageAttachment[]>;
+    resolvePaths(
+      rawPaths: string[],
+      workspacePath?: string | null
+    ): Promise<ResolvedFileTarget[]>;
+    revealInExplorer(targetPath: string): Promise<{
+      ok: boolean;
+      revealedPath?: string;
+      fallbackParent?: boolean;
+      error?: string;
+    }>;
+    openFile(targetPath: string): Promise<{ ok: boolean; error?: string }>;
+    saveAs(
+      sourcePath: string,
+      defaultName?: string
+    ): Promise<{ canceled: boolean; filePath?: string; error?: string }>;
+    saveClipboardImage(dataUrl: string, ext?: string): Promise<MessageAttachment>;
+    readPreview(
+      targetPath: string,
+      options?: { maxBytes?: number }
+    ): Promise<FilePreviewResult>;
+    listDir(
+      dirPath: string,
+      options?: { showHidden?: boolean }
+    ): Promise<WorkspaceTreeNode[]>;
+    listChatFiles(groupId?: string | null): Promise<ChatFileItem[]>;
+    searchMessages(options: {
+      query: string;
+      groupId?: string | null;
+      filter?: 'all' | 'files' | 'images';
+      senderId?: string | null;
+      limit?: number;
+    }): Promise<SearchMessageHit[]>;
+    forwardFiles(input: {
+      targetGroupIds: string[];
+      attachments: MessageAttachment[];
+      note?: string;
+    }): Promise<{ ok: boolean; sentCount: number }>;
+  };
+
+  bridge: {
+    getInfo(): Promise<BridgeServerInfo>;
+    listRelays(limit?: number): Promise<BridgeRelayRecord[]>;
+    ask(input: BridgeAskInput): Promise<BridgeRelayRecord>;
+    approve(
+      relayId: string,
+      options?: { alwaysAllowTarget?: boolean }
+    ): Promise<{ ok: boolean }>;
+    reject(relayId: string, reason?: string): Promise<{ ok: boolean }>;
+    abort(relayId: string): Promise<{ ok: boolean }>;
+    stopAll(): Promise<{ abortedCount: number }>;
+    clearRelays(): Promise<{ ok: boolean }>;
+    setGlobalDshRegistered(enabled: boolean): Promise<{
+      ok: boolean;
+      registered: boolean;
+      backupPath?: string | null;
+      error?: string | null;
     }>;
   };
 

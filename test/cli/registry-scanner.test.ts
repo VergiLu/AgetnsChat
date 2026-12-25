@@ -321,7 +321,14 @@ describe('Windows Registry Scanner', () => {
       enableLocalDmBridge: true,
       dshNativePassthrough: true,
       customAgentFolders: [],
-      initialRegistryScanCompleted: false
+      initialRegistryScanCompleted: false,
+      appMode: 'group',
+      bridgeLayout: 'split',
+      fileClickAction: 'reveal_in_explorer',
+      bridgeRequireApproval: false,
+      bridgeEnabledTargets: ['codex', 'agy'],
+      bridgeAllowWriteTargets: [],
+      bridgeGlobalDshRegistered: false
     };
 
     const map = new Map<CliProviderId, CliProviderRecord>();

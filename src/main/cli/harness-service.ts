@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -10,7 +11,7 @@ import {
   writeFileSync
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type {
   AppStreamEvent,
   CliProviderRecord,
@@ -22,6 +23,14 @@ import { killProcessTree, resolveSpawnSpec, stripAnsi } from './process-runner';
 
 export const AGENTSCHAT_WEB_PROFILE = 'agentschat-web';
 export const AGENTSCHAT_HEADLESS_PROFILE = 'agentschat-headless';
+export const BRIDGE_MCP_MARKER_BEGIN = '# BEGIN AGENTSCHAT_BRIDGE_MCP';
+export const BRIDGE_MCP_MARKER_END = '# END AGENTSCHAT_BRIDGE_MCP';
+
+export interface SyncHarnessProfilesOptions {
+  bridgeMcpScriptPath?: string | null;
+  bridgeDataDir?: string | null;
+  nodeCommand?: string | null;
+}
 
 export interface SyncedHarnessProfiles {
   webProfile: string;
@@ -30,6 +39,15 @@ export interface SyncedHarnessProfiles {
   headlessPlugins: string[];
   desktopModel: string | null;
   desktopReasoningEffort: string | null;
+  bridgeMcpInjected: boolean;
+}
+
+export interface RegisterGlobalDshBridgeOptions {
+  bridgeMcpScriptPath?: string | null;
+  bridgeDataDir?: string | null;
+  nodeCommand?: string | null;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
 }
 
 const UI_ONLY_PLUGIN_RE = /(?:theme|widget|market|ui-)/i;
@@ -53,6 +71,263 @@ interface PluginPackageJson {
 
 function resolveDshHome(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
   return env.DSH_HOME?.trim() || join(home, '.dsh');
+}
+
+function isFileSafe(targetPath: string): boolean {
+  try {
+    return statSync(targetPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves `agentschat-bridge-mcp.mjs` cleanly across both packaged Electron (`resourcesPath/bin`)
+ * and development (`<projectRoot>/resources/bin`) layouts.
+ */
+export function resolveBridgeMcpScriptPath(
+  options: {
+    resourcesPath?: string | null;
+    cwd?: string;
+    isFile?: (targetPath: string) => boolean;
+  } = {}
+): string {
+  const isFile = options.isFile ?? isFileSafe;
+  const cwd = options.cwd ?? process.cwd();
+  const resPath =
+    options.resourcesPath !== undefined
+      ? options.resourcesPath
+      : (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath ?? null;
+
+  const candidates: string[] = [];
+  if (resPath) {
+    candidates.push(join(resPath, 'bin', 'agentschat-bridge-mcp.mjs'));
+    candidates.push(join(resPath, 'resources', 'bin', 'agentschat-bridge-mcp.mjs'));
+  }
+
+  candidates.push(
+    join(cwd, 'resources', 'bin', 'agentschat-bridge-mcp.mjs'),
+    resolve(cwd, '..', 'resources', 'bin', 'agentschat-bridge-mcp.mjs')
+  );
+
+  if (typeof __dirname === 'string') {
+    candidates.push(
+      resolve(__dirname, '..', '..', 'resources', 'bin', 'agentschat-bridge-mcp.mjs'),
+      resolve(__dirname, '..', '..', '..', 'resources', 'bin', 'agentschat-bridge-mcp.mjs')
+    );
+  }
+
+  for (const cand of candidates) {
+    if (isFile(cand)) return cand;
+  }
+
+  return resPath
+    ? join(resPath, 'bin', 'agentschat-bridge-mcp.mjs')
+    : join(cwd, 'resources', 'bin', 'agentschat-bridge-mcp.mjs');
+}
+
+function resolveDefaultNodeCommand(env: NodeJS.ProcessEnv = process.env): string {
+  const pathVal = env.PATH || env.Path || '';
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const exeName = process.platform === 'win32' ? 'node.exe' : 'node';
+
+  for (const rawDir of pathVal.split(sep)) {
+    const dir = rawDir.trim().replace(/^"+|"+$/g, '');
+    if (!dir) continue;
+    const cand = join(dir, exeName);
+    if (isFileSafe(cand)) return cand;
+  }
+
+  if (!('electron' in process.versions) && isFileSafe(process.execPath)) {
+    return process.execPath;
+  }
+
+  return 'node';
+}
+
+export function formatBridgeMcpPatchBlock(options: {
+  bridgeMcpScriptPath: string;
+  bridgeDataDir?: string | null;
+  nodeCommand?: string | null;
+}): string {
+  const nodeCmd = options.nodeCommand?.trim() || 'node';
+  const lines = [
+    BRIDGE_MCP_MARKER_BEGIN,
+    '- insert:',
+    '    - id: mcp-agentschat-bridge',
+    "      name: '@deepseek-ai/dsh-mcp-client'",
+    '      config:',
+    '        serverName: agentschat_bridge',
+    '        transport: stdio',
+    `        command: ${JSON.stringify(nodeCmd)}`,
+    '        args:',
+    `          - ${JSON.stringify(options.bridgeMcpScriptPath)}`
+  ];
+
+  if (options.bridgeDataDir && options.bridgeDataDir.trim()) {
+    lines.push(
+      '        env:',
+      `          AGENTSCHAT_DATA_DIR: ${JSON.stringify(options.bridgeDataDir.trim())}`
+    );
+  }
+
+  lines.push(BRIDGE_MCP_MARKER_END);
+  return lines.join('\n');
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const MARKER_BLOCK_RE = new RegExp(
+  `(?:\\r?\\n)*${escapeRegExp(BRIDGE_MCP_MARKER_BEGIN)}[\\s\\S]*?${escapeRegExp(BRIDGE_MCP_MARKER_END)}\\r?\\n?`,
+  'g'
+);
+
+/**
+ * Strips any previously injected `# BEGIN AGENTSCHAT_BRIDGE_MCP ... # END AGENTSCHAT_BRIDGE_MCP` block.
+ */
+function stripBridgeMcpBlock(content: string): string {
+  return content.replace(MARKER_BLOCK_RE, '\n').replace(/\n{3,}/g, '\n\n');
+}
+
+function isEmptyYamlPatchBody(content: string): boolean {
+  const nonComment = content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'))
+    .join('\n')
+    .trim();
+  return nonComment === '' || nonComment === '[]';
+}
+
+function extractLeadingComments(content: string): string {
+  const lines = content.split(/\r?\n/);
+  const comments: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed === '' || trimmed.startsWith('#')) {
+      comments.push(line);
+    } else {
+      break;
+    }
+  }
+  return comments.join('\n').trimEnd();
+}
+
+/**
+ * Idempotently merges (or removes) the marked `mcp-agentschat-bridge` block inside a Cordis YAML patch file,
+ * gracefully handling empty `[]` patch files without corrupting YAML syntax or user comments/plugins.
+ */
+export function upsertBridgeMcpInPatchYaml(
+  existingContent: string,
+  block: string | null
+): string {
+  const stripped = stripBridgeMcpBlock(existingContent);
+  const emptyBody = isEmptyYamlPatchBody(stripped);
+
+  if (!block) {
+    if (emptyBody) {
+      const comments = extractLeadingComments(stripped);
+      return comments ? `${comments}\n[]\n` : '[]\n';
+    }
+    return `${stripped.trimEnd()}\n`;
+  }
+
+  if (emptyBody) {
+    const comments = extractLeadingComments(stripped);
+    return comments ? `${comments}\n${block}\n` : `${block}\n`;
+  }
+
+  return `${stripped.trimEnd()}\n${block}\n`;
+}
+
+/**
+ * Checks whether `mcp-agentschat-bridge` is registered in the user's global `~/.dsh/cordis.patch.yml`.
+ */
+export function isGlobalDshBridgeMcpRegistered(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir()
+): boolean {
+  const patchPath = join(resolveDshHome(env, home), 'cordis.patch.yml');
+  if (!existsSync(patchPath)) return false;
+  try {
+    const raw = readFileSync(patchPath, 'utf8');
+    return raw.includes(BRIDGE_MCP_MARKER_BEGIN) || /id:\s*mcp-agentschat-bridge\b/.test(raw);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Safely registers or unregisters `mcp-agentschat-bridge` in `~/.dsh/cordis.patch.yml` ONLY when
+ * explicitly requested by the user. Creates `~/.dsh/cordis.patch.yml.bak` before any modification
+ * and uses clear markers so unregister is 100% lossless and leaves existing entries (e.g. `mcp-codegraph`) intact.
+ */
+export function registerGlobalDshBridgeMcp(
+  enable: boolean,
+  options: RegisterGlobalDshBridgeOptions = {}
+): { ok: boolean; registered: boolean; backupPath?: string | null; error?: string | null } {
+  const env = options.env ?? process.env;
+  const home = options.homeDir ?? homedir();
+  const dshHome = resolveDshHome(env, home);
+  const patchPath = join(dshHome, 'cordis.patch.yml');
+  const backupPath = `${patchPath}.bak`;
+
+  try {
+    mkdirSync(dshHome, { recursive: true });
+    const hadExisting = existsSync(patchPath);
+    const current = hadExisting ? readFileSync(patchPath, 'utf8') : '';
+
+    let createdBackup: string | null = null;
+    if (hadExisting) {
+      copyFileSync(patchPath, backupPath);
+      createdBackup = backupPath;
+    }
+
+    if (enable) {
+      const scriptPath = options.bridgeMcpScriptPath?.trim() || resolveBridgeMcpScriptPath();
+      const nodeCmd = options.nodeCommand?.trim() || resolveDefaultNodeCommand(env);
+      const block = formatBridgeMcpPatchBlock({
+        bridgeMcpScriptPath: scriptPath,
+        bridgeDataDir: options.bridgeDataDir,
+        nodeCommand: nodeCmd
+      });
+      const updated = upsertBridgeMcpInPatchYaml(current, block);
+      writeFileSync(patchPath, updated, 'utf8');
+      return {
+        ok: true,
+        registered: true,
+        backupPath: createdBackup,
+        error: null
+      };
+    }
+
+    if (!hadExisting) {
+      return {
+        ok: true,
+        registered: false,
+        backupPath: null,
+        error: null
+      };
+    }
+
+    const updated = upsertBridgeMcpInPatchYaml(current, null);
+    writeFileSync(patchPath, updated, 'utf8');
+    return {
+      ok: true,
+      registered: false,
+      backupPath: createdBackup,
+      error: null
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      registered: isGlobalDshBridgeMcpRegistered(env, home),
+      backupPath: null,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
 }
 
 function parseDesktopModelMeta(patchText: string): {
@@ -111,11 +386,13 @@ function isHeadlessCompatiblePlugin(bundleName: string, desktopNm: string): bool
 
 /**
  * Non-destructively mirrors the user's DeepSeek Harness `desktop` profile plugins & config
- * into dedicated `agentschat-web` and `agentschat-headless` profiles (NEVER modifies `desktop`).
+ * into dedicated `agentschat-web` and `agentschat-headless` profiles (NEVER modifies `desktop`),
+ * and automatically injects `mcp-agentschat-bridge` when `bridgeMcpScriptPath` is provided or resolvable.
  */
 export function syncHarnessProfiles(
   env: NodeJS.ProcessEnv = process.env,
-  home: string = homedir()
+  home: string = homedir(),
+  options: SyncHarnessProfilesOptions = {}
 ): SyncedHarnessProfiles {
   const dshHome = resolveDshHome(env, home);
   const desktopDir = join(dshHome, 'profiles', 'desktop');
@@ -130,7 +407,8 @@ export function syncHarnessProfiles(
       webPlugins: [],
       headlessPlugins: [],
       desktopModel: null,
-      desktopReasoningEffort: null
+      desktopReasoningEffort: null,
+      bridgeMcpInjected: false
     };
   }
 
@@ -145,6 +423,28 @@ export function syncHarnessProfiles(
     const { model: desktopModel, reasoningEffort: desktopReasoningEffort, modelBlock } =
       parseDesktopModelMeta(desktopPatch);
 
+    // Prepare idempotent bridge MCP insert block when script path is provided (or exists on disk)
+    const explicitScript = options.bridgeMcpScriptPath;
+    let resolvedScript: string | null = null;
+    if (explicitScript === null) {
+      resolvedScript = null;
+    } else if (typeof explicitScript === 'string' && explicitScript.trim()) {
+      resolvedScript = explicitScript.trim();
+    } else {
+      const candidate = resolveBridgeMcpScriptPath();
+      if (isFileSafe(candidate)) {
+        resolvedScript = candidate;
+      }
+    }
+
+    const bridgeBlock = resolvedScript
+      ? formatBridgeMcpPatchBlock({
+          bridgeMcpScriptPath: resolvedScript,
+          bridgeDataDir: options.bridgeDataDir,
+          nodeCommand: options.nodeCommand?.trim() || resolveDefaultNodeCommand(env)
+        })
+      : null;
+
     // 1) agentschat-web: mirrors ALL desktop bundles minus @deepseek-ai/dsh-desktop-host
     const webDir = join(dshHome, 'profiles', AGENTSCHAT_WEB_PROFILE);
     mkdirSync(webDir, { recursive: true });
@@ -158,6 +458,8 @@ export function syncHarnessProfiles(
 
     let webProfile = 'web';
     let effectiveWebPlugins: string[] = [];
+    let bridgeMcpInjected = false;
+
     if (webLinked) {
       writeFileSync(
         join(webDir, 'package.json'),
@@ -174,12 +476,14 @@ export function syncHarnessProfiles(
         'utf8'
       );
       writeFileSync(join(webDir, 'cordis.yml'), '[]\n', 'utf8');
-      writeFileSync(join(webDir, 'cordis.patch.yml'), desktopPatch, 'utf8');
+      const webPatchContent = upsertBridgeMcpInPatchYaml(desktopPatch, bridgeBlock);
+      writeFileSync(join(webDir, 'cordis.patch.yml'), webPatchContent, 'utf8');
       webProfile = AGENTSCHAT_WEB_PROFILE;
       effectiveWebPlugins = webUserPlugins;
+      if (bridgeBlock) bridgeMcpInjected = true;
     }
 
-    // 2) agentschat-headless: mirrors backend-safe tool bundles (e.g. dsh-office-tools) + agent-default-model
+    // 2) agentschat-headless: mirrors backend-safe tool bundles (e.g. dsh-office-tools) + agent-default-model + bridge MCP
     const hlDir = join(dshHome, 'profiles', AGENTSCHAT_HEADLESS_PROFILE);
     mkdirSync(hlDir, { recursive: true });
     const hlUserPlugins = desktopBundles.filter((b) => isHeadlessCompatiblePlugin(b, desktopNm));
@@ -194,7 +498,7 @@ export function syncHarnessProfiles(
 
     let headlessProfile = 'headless';
     let effectiveHlPlugins: string[] = [];
-    if (hlLinked && (hlUserPlugins.length > 0 || modelBlock)) {
+    if (hlLinked && (hlUserPlugins.length > 0 || modelBlock || bridgeBlock)) {
       writeFileSync(
         join(hlDir, 'package.json'),
         JSON.stringify(
@@ -210,13 +514,12 @@ export function syncHarnessProfiles(
         'utf8'
       );
       writeFileSync(join(hlDir, 'cordis.yml'), '[]\n', 'utf8');
-      writeFileSync(
-        join(hlDir, 'cordis.patch.yml'),
-        modelBlock ? `${modelBlock}\n` : '[]\n',
-        'utf8'
-      );
+      const baseHlPatch = modelBlock ? `${modelBlock}\n` : '[]\n';
+      const hlPatchContent = upsertBridgeMcpInPatchYaml(baseHlPatch, bridgeBlock);
+      writeFileSync(join(hlDir, 'cordis.patch.yml'), hlPatchContent, 'utf8');
       headlessProfile = AGENTSCHAT_HEADLESS_PROFILE;
       effectiveHlPlugins = hlUserPlugins;
+      if (bridgeBlock) bridgeMcpInjected = true;
     }
 
     return {
@@ -225,7 +528,8 @@ export function syncHarnessProfiles(
       webPlugins: effectiveWebPlugins,
       headlessPlugins: effectiveHlPlugins,
       desktopModel,
-      desktopReasoningEffort
+      desktopReasoningEffort,
+      bridgeMcpInjected
     };
   } catch {
     return {
@@ -234,7 +538,8 @@ export function syncHarnessProfiles(
       webPlugins: [],
       headlessPlugins: [],
       desktopModel: null,
-      desktopReasoningEffort: null
+      desktopReasoningEffort: null,
+      bridgeMcpInjected: false
     };
   }
 }
@@ -365,6 +670,8 @@ export interface HarnessWebManagerDeps {
   emit: (event: AppStreamEvent) => void;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
+  bridgeMcpScriptPath?: string | null;
+  dataDir?: string | null;
 }
 
 export class HarnessWebManager {
@@ -375,7 +682,10 @@ export class HarnessWebManager {
 
   constructor(deps: HarnessWebManagerDeps) {
     this.deps = deps;
-    const synced = syncHarnessProfiles(deps.env, deps.homeDir);
+    const synced = syncHarnessProfiles(deps.env, deps.homeDir, {
+      bridgeMcpScriptPath: deps.bridgeMcpScriptPath,
+      bridgeDataDir: deps.dataDir
+    });
     this.status = {
       state: 'stopped',
       url: null,
@@ -401,7 +711,10 @@ export class HarnessWebManager {
   }
 
   syncProfiles(): SyncedHarnessProfiles {
-    const synced = syncHarnessProfiles(this.deps.env, this.deps.homeDir);
+    const synced = syncHarnessProfiles(this.deps.env, this.deps.homeDir, {
+      bridgeMcpScriptPath: this.deps.bridgeMcpScriptPath,
+      bridgeDataDir: this.deps.dataDir
+    });
     this.updateStatus({
       profileName: synced.webProfile,
       syncedPlugins: synced.webPlugins,
@@ -454,7 +767,10 @@ export class HarnessWebManager {
 
     const synced =
       options.syncPlugins !== false
-        ? syncHarnessProfiles(this.deps.env, this.deps.homeDir)
+        ? syncHarnessProfiles(this.deps.env, this.deps.homeDir, {
+            bridgeMcpScriptPath: this.deps.bridgeMcpScriptPath,
+            bridgeDataDir: this.deps.dataDir
+          })
         : this.syncProfiles();
 
     const runtime: ResolvedRuntimeInfo = provider.resolvedRuntime;
@@ -484,7 +800,11 @@ export class HarnessWebManager {
           '0',
           '--no-open'
         ];
-        const spec = resolveSpawnSpec(runtime, cliArgs);
+        const extraEnv: Record<string, string> = {};
+        if (this.deps.dataDir && this.deps.dataDir.trim()) {
+          extraEnv.AGENTSCHAT_DATA_DIR = this.deps.dataDir.trim();
+        }
+        const spec = resolveSpawnSpec(runtime, cliArgs, extraEnv);
         const child = spawn(spec.command, spec.args, {
           env: spec.env,
           shell: spec.shell,

@@ -35,6 +35,7 @@ import type {
   SendMessageInput,
   ToolEvent
 } from '../../shared/types';
+import { extractReferencedFiles } from '../bridge/bridge-relay';
 import { buildAgentContext, isContextDivider, type PipelineFraming, type RosterEntry } from './context-builder';
 import { parseAgentDms, sanitizeStreamingDmText } from './dm-protocol';
 import { ChatGuard, isAbortError, type Discussion } from './guard';
@@ -894,11 +895,18 @@ export class ChatOrchestrator {
         ? parseMentions(content, this.toCandidates(roster)).agentIds.filter((id) => id !== agentId)
         : [];
 
+    const finalTools = result?.toolEvents?.length ? result.toolEvents : tools;
+    const referencedFiles = extractReferencedFiles({
+      text: content,
+      toolEvents: finalTools,
+      workspacePath: group.workspacePath
+    });
+
     const updated =
       this.store.updateMessage(placeholder.messageId, {
         content,
         thinkingText: result?.thinkingText || thinking,
-        toolEvents: result?.toolEvents?.length ? result.toolEvents : tools,
+        toolEvents: finalTools,
         status,
         latencyMs,
         exitCode: exitCode ?? null,
@@ -908,6 +916,7 @@ export class ChatOrchestrator {
           ...baseMeta,
           sessionId: newSession ?? sessionId ?? null,
           commandSummary: result?.commandSummary ?? null,
+          ...(referencedFiles.length > 0 ? { referencedFiles } : {}),
           ...(sentDmMessageIds.length > 0
             ? {
                 sentDmCount: sentDmMessageIds.length,

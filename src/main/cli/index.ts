@@ -73,11 +73,20 @@ import {
 import {
   AGENTSCHAT_HEADLESS_PROFILE,
   AGENTSCHAT_WEB_PROFILE,
+  BRIDGE_MCP_MARKER_BEGIN,
+  BRIDGE_MCP_MARKER_END,
   HarnessWebManager,
   decodeDshWorkspaceSlug,
+  formatBridgeMcpPatchBlock,
+  isGlobalDshBridgeMcpRegistered,
   listHarnessSessions,
+  registerGlobalDshBridgeMcp,
+  resolveBridgeMcpScriptPath,
   syncHarnessProfiles,
+  upsertBridgeMcpInPatchYaml,
   type HarnessWebManagerDeps,
+  type RegisterGlobalDshBridgeOptions,
+  type SyncHarnessProfilesOptions,
   type SyncedHarnessProfiles
 } from './harness-service';
 import {
@@ -110,6 +119,8 @@ export {
   AGENTSCHAT_WEB_PROFILE,
   AdapterError,
   AgyStreamParser,
+  BRIDGE_MCP_MARKER_BEGIN,
+  BRIDGE_MCP_MARKER_END,
   CodexStreamParser,
   DEFAULT_FOLDER_MAX_DEPTH,
   DEFAULT_FOLDER_MAX_DIRS,
@@ -129,6 +140,7 @@ export {
   discoverProvider,
   dshAdapter,
   extractInstallDirFromUninstallEntry,
+  formatBridgeMcpPatchBlock,
   formatCodexQuotaSummary,
   formatDshQuotaSummary,
   getBuiltinAdapter,
@@ -138,6 +150,7 @@ export {
   inspectAllProviders,
   inspectDshCredentialMetadata,
   inspectProviderHealth,
+  isGlobalDshBridgeMcpRegistered,
   killProcessTree,
   listHarnessSessions,
   parseAgyModels,
@@ -149,6 +162,8 @@ export {
   readCodexQuotaFromSessions,
   readDshQuotaFromUsageFile,
   readInstallerScanSnapshot,
+  registerGlobalDshBridgeMcp,
+  resolveBridgeMcpScriptPath,
   resolveRegistryScanScriptPath,
   resolveRuntimeForPath,
   resolveSpawnSpec,
@@ -157,7 +172,8 @@ export {
   scanWindowsRegistry,
   stripAnsi,
   syncHarnessProfiles,
-  toggleAgyServer
+  toggleAgyServer,
+  upsertBridgeMcpInPatchYaml
 };
 
 export type {
@@ -181,6 +197,7 @@ export type {
   RawEnvPathDir,
   RawRegistryScanPayload,
   RawUninstallEntry,
+  RegisterGlobalDshBridgeOptions,
   RegistryAppEntry,
   RegistryScanReport,
   RegistryScannerDeps,
@@ -188,6 +205,7 @@ export type {
   RunProcessOptions,
   RunProcessResult,
   SpawnSpec,
+  SyncHarnessProfilesOptions,
   SyncedHarnessProfiles
 };
 

@@ -6,26 +6,53 @@ import { CliStartupBanner } from './components/CliStartupBanner';
 import { GroupList } from './components/GroupList';
 import { ChatArea } from './components/ChatArea';
 import { HarnessWorkbench } from './components/HarnessWorkbench';
+import { BridgeModeHeader, BridgeModeView } from './components/BridgeModeView';
 import { CliDiagnostics } from './components/CliDiagnostics';
 import { AgentDirectory } from './components/AgentDirectory';
 import { SettingsPanel } from './components/SettingsPanel';
 import { CreateGroupModal } from './components/CreateGroupModal';
 import { RawLogModal } from './components/RawLogModal';
 import { FolderVerifyModal } from './components/FolderVerifyModal';
+import { ImageLightbox } from './components/ImageLightbox';
+import { FilePreviewModal } from './components/FilePreviewModal';
+import { ChatSearchModal } from './components/ChatSearchModal';
+import { ForwardFileModal } from './components/ForwardFileModal';
 
 export const App: React.FC = () => {
   const activeTab = useAppStore((s) => s.activeTab);
+  const activeGroupId = useAppStore((s) => s.activeGroupId);
+  const appMode = useAppStore((s) => s.settings.appMode);
+  const bridgeLayout = useAppStore((s) => s.settings.bridgeLayout);
   const harnessState = useAppStore((s) => s.harnessStatus.state);
   const initialize = useAppStore((s) => s.initialize);
   const toasts = useAppStore((s) => s.toasts);
   const dismissToast = useAppStore((s) => s.dismissToast);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const filePreviewTarget = useAppStore((s) => s.filePreviewTarget);
+  const closeFilePreview = useAppStore((s) => s.closeFilePreview);
+  const openFilePreview = useAppStore((s) => s.openFilePreview);
+  const lightboxImage = useAppStore((s) => s.lightboxImage);
+  const closeLightbox = useAppStore((s) => s.closeLightbox);
+  const chatSearchOpen = useAppStore((s) => s.chatSearchOpen);
+  const setChatSearchOpen = useAppStore((s) => s.setChatSearchOpen);
+  const forwardAttachments = useAppStore((s) => s.forwardAttachments);
+  const setForwardAttachments = useAppStore((s) => s.setForwardAttachments);
+  const jumpToMessage = useAppStore((s) => s.jumpToMessage);
+  const attachPathsToGroup = useAppStore((s) => s.attachPathsToGroup);
+
   const [harnessMounted, setHarnessMounted] = useState(false);
 
+  const isBridgeMode = appMode === 'bridge';
+  const showHarnessInGroup = !isBridgeMode && activeTab === 'harness';
+  const showHarnessInBridge = isBridgeMode && bridgeLayout !== 'monitor_only';
+  const showHarness = showHarnessInGroup || showHarnessInBridge;
+
   useEffect(() => {
-    if (activeTab === 'harness' || harnessState === 'running' || harnessState === 'starting') {
+    if (showHarness || harnessState === 'running' || harnessState === 'starting') {
       setHarnessMounted(true);
     }
-  }, [activeTab, harnessState]);
+  }, [showHarness, harnessState]);
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -43,49 +70,126 @@ export const App: React.FC = () => {
     };
   }, [initialize]);
 
+  // Global Ctrl+F / Cmd+F opens WeChat Chat & File Search in Group Mode
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        if (useAppStore.getState().settings.appMode === 'group') {
+          e.preventDefault();
+          setChatSearchOpen(true);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [setChatSearchOpen]);
+
+  const handleAttachPathToCurrentGroup = (targetPath: string) => {
+    if (!activeGroupId) {
+      pushToast('warning', '请先选择一个群聊或私聊会话');
+      return;
+    }
+    void attachPathsToGroup(activeGroupId, [targetPath]).then((added) => {
+      if (added.length > 0) {
+        pushToast('success', `已将 ${added[0].name} 附带到当前输入框`);
+      }
+    });
+  };
+
+  const handleForwardSingleFile = (targetPath: string, name: string) => {
+    const ext = name.includes('.') ? name.split('.').pop()?.toLowerCase() : undefined;
+    const isImg = Boolean(ext && ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'].includes(ext));
+    setForwardAttachments([
+      {
+        name,
+        path: targetPath,
+        kind: isImg ? 'image' : 'file',
+        ext,
+        source: 'forward'
+      }
+    ]);
+  };
+
   return (
     <div className="flex h-screen w-screen overflow-hidden">
       {/* Column 1: Left Navigation Rail (64px) */}
       <SidebarRail />
 
-      {/* Right Main Area: Startup CLI Banner + Active View */}
+      {/* Right Main Area: Startup CLI Banner + Optional Bridge Header + Persistent Stage */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <CliStartupBanner />
 
-        {harnessMounted && (
-          <div
-            className={
-              activeTab === 'harness'
-                ? 'wx-view-enter flex min-h-0 flex-1 overflow-hidden'
-                : 'hidden'
-            }
-          >
-            <HarnessWorkbench />
-          </div>
-        )}
+        <div className="shrink-0">{isBridgeMode && <BridgeModeHeader />}</div>
 
-        {activeTab !== 'harness' && (
-          <div key={activeTab} className="wx-view-enter flex min-h-0 flex-1 overflow-hidden">
-            {activeTab === 'chats' && (
-              <>
-                <GroupList />
-                <ChatArea />
-              </>
-            )}
+        {/* Stable stage container keeps HarnessWorkbench webview alive across Group ⇄ Bridge switches */}
+        <div key="workspace-stage" className="flex min-h-0 flex-1 overflow-hidden">
+          {harnessMounted && (
+            <div
+              className={
+                showHarness
+                  ? showHarnessInBridge && bridgeLayout === 'split'
+                    ? 'flex min-h-0 min-w-0 flex-1 overflow-hidden border-r'
+                    : 'wx-view-enter flex min-h-0 min-w-0 flex-1 overflow-hidden'
+                  : 'hidden'
+              }
+              style={{ borderColor: 'var(--wx-border)' }}
+            >
+              <HarnessWorkbench />
+            </div>
+          )}
 
-            {activeTab === 'agents' && <AgentDirectory />}
+          {isBridgeMode && bridgeLayout !== 'harness_full' && (
+            <BridgeModeView layout={bridgeLayout} />
+          )}
 
-            {activeTab === 'diagnostics' && <CliDiagnostics />}
+          {!isBridgeMode && activeTab !== 'harness' && (
+            <div key={activeTab} className="wx-view-enter flex min-h-0 flex-1 overflow-hidden">
+              {activeTab === 'chats' && (
+                <>
+                  <GroupList />
+                  <ChatArea />
+                </>
+              )}
 
-            {activeTab === 'settings' && <SettingsPanel />}
-          </div>
-        )}
+              {activeTab === 'agents' && <AgentDirectory />}
+
+              {activeTab === 'diagnostics' && <CliDiagnostics />}
+
+              {activeTab === 'settings' && <SettingsPanel />}
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* Modals */}
+      {/* Modals & Lightbox */}
       <CreateGroupModal />
       <RawLogModal />
       <FolderVerifyModal />
+      <ImageLightbox
+        image={lightboxImage}
+        onClose={closeLightbox}
+        onForward={handleForwardSingleFile}
+      />
+      <FilePreviewModal
+        target={filePreviewTarget}
+        onClose={closeFilePreview}
+        onAttachPath={handleAttachPathToCurrentGroup}
+        onForward={handleForwardSingleFile}
+      />
+      <ChatSearchModal
+        open={chatSearchOpen}
+        currentGroupId={activeGroupId}
+        onClose={() => setChatSearchOpen(false)}
+        onJumpToMessage={(gid, mid) => void jumpToMessage(gid, mid)}
+        onPreviewFile={(path) => openFilePreview({ path })}
+      />
+      <ForwardFileModal
+        attachments={forwardAttachments}
+        onClose={() => setForwardAttachments(null)}
+        onForwarded={(count) => {
+          pushToast('success', `已转发至 ${count} 个会话`);
+        }}
+      />
 
       {/* Toast Notifications */}
       {toasts.length > 0 && (

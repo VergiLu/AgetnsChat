@@ -13,10 +13,22 @@ import {
   ShieldCheck,
   ShieldAlert,
   History,
-  Zap
+  Zap,
+  Search,
+  FolderKanban,
+  Upload,
+  Folder,
+  Paperclip,
+  X
 } from 'lucide-react';
 import appIconUrl from '../assets/app-icon.svg';
-import type { AgentRecord, ChatMode, CliProviderRecord, MessageRecord } from '@shared/types';
+import type {
+  AgentRecord,
+  ChatMode,
+  CliProviderRecord,
+  MessageAttachment,
+  MessageRecord
+} from '@shared/types';
 import { useAppStore } from '../store/useAppStore';
 import { MessageBubble } from './MessageBubble';
 import { ChatComposer } from './ChatComposer';
@@ -49,6 +61,7 @@ export const ChatArea: React.FC = () => {
   const rightPanelTab = useAppStore((s) => s.rightPanelTab);
   const quotaPanelOpen = useAppStore((s) => s.quotaPanelOpen);
   const toggleGroupDrawer = useAppStore((s) => s.toggleGroupDrawer);
+  const toggleRightPanelTab = useAppStore((s) => s.toggleRightPanelTab);
   const setQuotaPanelOpen = useAppStore((s) => s.setQuotaPanelOpen);
   const openDirect = useAppStore((s) => s.openDirect);
   const selectGroup = useAppStore((s) => s.selectGroup);
@@ -69,12 +82,22 @@ export const ChatArea: React.FC = () => {
   const replyToByGroup = useAppStore((s) => s.replyToByGroup);
   const setReplyTo = useAppStore((s) => s.setReplyTo);
   const appendToDraft = useAppStore((s) => s.appendToDraft);
+  const addAttachments = useAppStore((s) => s.addAttachments);
+  const attachPathsToGroup = useAppStore((s) => s.attachPathsToGroup);
   const setRawLogMessage = useAppStore((s) => s.setRawLogMessage);
+  const openFilePreview = useAppStore((s) => s.openFilePreview);
+  const openLightbox = useAppStore((s) => s.openLightbox);
+  const setChatSearchOpen = useAppStore((s) => s.setChatSearchOpen);
+  const setForwardAttachments = useAppStore((s) => s.setForwardAttachments);
+  const highlightedMessageId = useAppStore((s) => s.highlightedMessageId);
 
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [dshSessionMenuOpen, setDshSessionMenuOpen] = useState(false);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
+  const [isDragActive, setIsDragActive] = useState(false);
+  const [pendingDroppedFolders, setPendingDroppedFolders] = useState<MessageAttachment[]>([]);
+  const dragDepthRef = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const seenMsgIdsRef = useRef<Set<string>>(new Set());
   const seenGroupRef = useRef<string | null>(null);
@@ -150,8 +173,24 @@ export const ChatArea: React.FC = () => {
     seenMsgIdsRef.current = new Set(messages.map((m) => m.messageId));
     setIsAtBottom(true);
     setHasUnseenBelow(false);
+    setPendingDroppedFolders([]);
     requestAnimationFrame(() => scrollToBottom('auto'));
   }, [group?.id, scrollToBottom]);
+
+  // Smoothly scroll to search-jumped message when highlightedMessageId updates
+  useEffect(() => {
+    if (!highlightedMessageId) return;
+    requestAnimationFrame(() => {
+      const container = scrollRef.current;
+      if (!container) return;
+      const targetEl = container.querySelector(
+        `[data-message-id="${CSS.escape(highlightedMessageId)}"]`
+      );
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+  }, [highlightedMessageId, messages.length]);
 
   // Track newly appended messages after initial group load
   const newMsgIds = useMemo(() => {
@@ -247,6 +286,7 @@ export const ChatArea: React.FC = () => {
   const directProvider = directAgent ? providerMap.get(directAgent.providerId) : undefined;
   const rightPanelVisible = quotaPanelOpen || groupDrawerOpen;
   const isInfoDrawerActive = groupDrawerOpen && rightPanelTab === 'info';
+  const isFilesDrawerActive = rightPanelVisible && rightPanelTab === 'files';
 
   const groupActiveIds = group.activeAgentIds ?? [];
   const isGroupRunning = groupActiveIds.length > 0;
@@ -317,13 +357,110 @@ export const ChatArea: React.FC = () => {
     }
   };
 
+  // Drag-and-Drop handlers for files, images, and folders
+  const handleDragEnter = (e: React.DragEvent) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragActive(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragActive(false);
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragActive(false);
+
+    const droppedFiles = Array.from(e.dataTransfer.files || []);
+    if (droppedFiles.length === 0) return;
+
+    const rawPaths = droppedFiles
+      .map((f) => window.agentChat?.files?.getPathForFile?.(f) || '')
+      .filter(Boolean);
+
+    if (rawPaths.length === 0) {
+      pushToast('warning', '未能获取拖入项目的本地磁盘路径');
+      return;
+    }
+
+    const inspected = window.agentChat?.files?.inspectPaths
+      ? await window.agentChat.files.inspectPaths(rawPaths).catch(() => [])
+      : rawPaths.map<MessageAttachment>((p) => ({
+          name: getFolderBasename(p),
+          path: p,
+          kind: 'file',
+          source: 'drop'
+        }));
+
+    const folders = inspected.filter((item) => item.kind === 'folder');
+    const regularFiles = inspected
+      .filter((item) => item.kind !== 'folder')
+      .map<MessageAttachment>((item) => ({ ...item, source: 'drop' }));
+
+    if (regularFiles.length > 0) {
+      addAttachments(group.id, regularFiles);
+      pushToast('success', `已添加 ${regularFiles.length} 个文件到发送栏`);
+    }
+
+    if (folders.length > 0) {
+      setPendingDroppedFolders(folders.map((f) => ({ ...f, source: 'drop' })));
+    }
+  };
+
+  const handleAttachDroppedFolders = () => {
+    if (pendingDroppedFolders.length === 0) return;
+    addAttachments(group.id, pendingDroppedFolders);
+    pushToast('success', `已将 ${pendingDroppedFolders.length} 个文件夹作为附件添加`);
+    setPendingDroppedFolders([]);
+  };
+
+  const handleSetDroppedFolderAsWorkspace = async () => {
+    const first = pendingDroppedFolders[0];
+    if (!first) return;
+    await updateGroup(group.id, { workspacePath: first.path });
+    pushToast('success', `已将「${first.name}」设为当前工作区`);
+    setPendingDroppedFolders([]);
+  };
+
   return (
     <div className="flex min-w-0 flex-1 overflow-hidden">
-      {/* Main Chat Column */}
+      {/* Main Chat Column (Full-area Drag & Drop target) */}
       <main
-        className="flex min-w-0 flex-1 flex-col"
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={(e) => void handleDrop(e)}
+        className="relative flex min-w-0 flex-1 flex-col"
         style={{ backgroundColor: 'var(--wx-chat-bg)' }}
       >
+        {/* Frosted WeChat Drag-and-Drop Overlay */}
+        {isDragActive && (
+          <div className="wx-drop-overlay pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-[#07C160] bg-[var(--wx-card-bg)]/85 backdrop-blur-sm shadow-2xl">
+            <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[#07C160]/15 text-[#07C160]">
+              <Upload className="h-7 w-7" />
+            </div>
+            <p className="mt-3 text-sm font-semibold text-[var(--wx-text-primary)]">
+              松开以传入文件、图片或文件夹
+            </p>
+            <p className="mt-1 text-xs text-[var(--wx-text-muted)]">
+              文件将附带给 Agent，拖入文件夹可选作附件或设为工作区
+            </p>
+          </div>
+        )}
         {/* Top Chat Header */}
         <header
           className="flex h-[56px] shrink-0 items-center justify-between gap-3 border-b px-5 backdrop-blur-md select-none"
@@ -612,6 +749,34 @@ export const ChatArea: React.FC = () => {
               </button>
             )}
 
+            {/* Search Chat History & Files (Ctrl+F) */}
+            <button
+              type="button"
+              onClick={() => setChatSearchOpen(true)}
+              title="查找聊天记录与文件 (Ctrl+F)"
+              className="wx-pressable flex h-8 w-8 items-center justify-center rounded-md text-[var(--wx-text-secondary)] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <Search className="h-4 w-4" />
+            </button>
+
+            {/* Chat Files & Workspace Tree Button */}
+            <button
+              type="button"
+              onClick={() =>
+                isFilesDrawerActive
+                  ? toggleRightPanelTab('quota')
+                  : toggleRightPanelTab('files')
+              }
+              title="聊天文件中心与工作区文件树"
+              className={`wx-pressable flex h-8 w-8 items-center justify-center rounded-md cursor-pointer ${
+                isFilesDrawerActive
+                  ? 'bg-[#07C160]/15 text-[#07C160]'
+                  : 'text-[var(--wx-text-secondary)] hover:bg-black/5 dark:hover:bg-white/10'
+              }`}
+            >
+              <FolderKanban className="h-4 w-4" />
+            </button>
+
             {/* Restore Quota Sidebar Button when collapsed */}
             {!rightPanelVisible && (
               <button
@@ -722,14 +887,34 @@ export const ChatArea: React.FC = () => {
                       repliedSenderName={getSenderName(replied)}
                       mentionNames={mentionNames}
                       otherMembers={otherMembers}
+                      workspacePath={group.workspacePath}
                       isDirect={isDirect}
                       animateEnter={newMsgIds.has(msg.messageId)}
+                      highlighted={highlightedMessageId === msg.messageId}
                       onQuoteReply={(target) => setReplyTo(group.id, target)}
                       onAskOtherComment={handleAskOtherComment}
                       onViewRawLog={(target) => setRawLogMessage(target)}
                       onContinueDiscussion={(extra) => continueDiscussion(group.id, extra)}
                       onOpenDirect={(agentId) => void openDirect(agentId)}
                       onJumpToGroup={(groupId) => void selectGroup(groupId)}
+                      onPreviewFile={(path, line, endLine) =>
+                        openFilePreview({ path, line, endLine })
+                      }
+                      onOpenLightbox={(att) =>
+                        openLightbox({
+                          path: att.path,
+                          name: att.name,
+                          dataUrl: att.previewDataUrl
+                        })
+                      }
+                      onForwardAttachment={(att) => setForwardAttachments([att])}
+                      onAttachPath={(path) => {
+                        void attachPathsToGroup(group.id, [path]).then((added) => {
+                          if (added.length > 0) {
+                            pushToast('success', `已将 ${added[0].name} 附带到输入框`);
+                          }
+                        });
+                      }}
                     />
                   </React.Fragment>
                 );
@@ -772,6 +957,54 @@ export const ChatArea: React.FC = () => {
             </button>
           )}
         </div>
+
+        {/* Dropped Folder 2-Choice Banner */}
+        {pendingDroppedFolders.length > 0 && (
+          <div
+            className="wx-popover-in mx-4 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#07C160]/40 px-3 py-2 text-xs shadow-md"
+            style={{ backgroundColor: 'var(--wx-card-bg)' }}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <Folder className="h-4 w-4 shrink-0 text-amber-500" />
+              <div className="min-w-0">
+                <div className="truncate font-medium text-[var(--wx-text-primary)]">
+                  检测到拖入文件夹：{pendingDroppedFolders.map((f) => f.name).join('、')}
+                </div>
+                <div className="truncate font-mono text-[10.5px] text-[var(--wx-text-muted)]">
+                  {pendingDroppedFolders[0].path}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleAttachDroppedFolders}
+                className="wx-pressable inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium text-[var(--wx-text-primary)] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                style={{ borderColor: 'var(--wx-border-strong)' }}
+              >
+                <Paperclip className="h-3 w-3 text-[#07C160]" />
+                <span>作为附件发给 Agent</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSetDroppedFolderAsWorkspace()}
+                className="wx-pressable inline-flex items-center gap-1 rounded-md bg-[#07C160] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#06AD56] cursor-pointer"
+              >
+                <FolderOpen className="h-3 w-3" />
+                <span>设为当前工作区</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingDroppedFolders([])}
+                className="rounded p-1 text-[var(--wx-text-muted)] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                title="取消"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Bottom Composer */}
         <ChatComposer

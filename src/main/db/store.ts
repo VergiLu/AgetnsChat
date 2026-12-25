@@ -1,11 +1,23 @@
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync
+} from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { basename, extname, join } from 'node:path';
 import type {
   AgentRecord,
   AgyServerStatus,
+  AppMode,
   AppSettings,
+  BridgeLayoutMode,
+  BridgeRelayRecord,
+  BridgeRelayStatus,
+  ChatFileItem,
   ChatMode,
   CliAuthStatus,
   CliCandidate,
@@ -17,6 +29,7 @@ import type {
   ConversationKind,
   CreateAgentInput,
   CreateGroupInput,
+  FileClickAction,
   GroupMemberRecord,
   GroupRecord,
   GroupWithDetails,
@@ -27,6 +40,8 @@ import type {
   ProviderQuotaSnapshot,
   RegistryScanReport,
   ResolvedRuntimeInfo,
+  SandboxMode,
+  SearchMessageHit,
   ToolEvent,
   UpdateAgentInput,
   UpdateGroupInput
@@ -70,7 +85,14 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   enableLocalDmBridge: true,
   dshNativePassthrough: true,
   customAgentFolders: [],
-  initialRegistryScanCompleted: false
+  initialRegistryScanCompleted: false,
+  appMode: 'group',
+  bridgeLayout: 'split',
+  fileClickAction: 'reveal_in_explorer',
+  bridgeRequireApproval: false,
+  bridgeEnabledTargets: ['codex', 'agy'],
+  bridgeAllowWriteTargets: [],
+  bridgeGlobalDshRegistered: false
 };
 
 export const DEFAULT_GROUP_ID = 'group-default';
@@ -129,6 +151,54 @@ interface JsonSnapshot {
   messages: MessageRecord[];
   settings: AppSettings;
   registryScanReport?: RegistryScanReport | null;
+  bridgeRelays?: BridgeRelayRecord[];
+  bridgeSessions?: Record<string, string>;
+}
+
+export interface CreateBridgeRelayInput {
+  id?: string;
+  sessionKey: string;
+  fromAgent: string;
+  targetProvider: CliProviderId;
+  targetAgentId: string;
+  prompt: string;
+  responseText?: string;
+  thinkingText?: string;
+  toolEvents?: ToolEvent[];
+  workspacePath?: string | null;
+  sandboxMode?: SandboxMode;
+  referencedFiles?: string[];
+  status?: BridgeRelayStatus;
+  latencyMs?: number | null;
+  exitCode?: number | null;
+  error?: string | null;
+  createdAt?: string;
+  finishedAt?: string | null;
+}
+
+export type UpdateBridgeRelayPatch = Partial<
+  Pick<
+    BridgeRelayRecord,
+    | 'responseText'
+    | 'thinkingText'
+    | 'toolEvents'
+    | 'workspacePath'
+    | 'sandboxMode'
+    | 'referencedFiles'
+    | 'status'
+    | 'latencyMs'
+    | 'exitCode'
+    | 'error'
+    | 'finishedAt'
+  >
+>;
+
+export interface SearchMessagesOptions {
+  query: string;
+  groupId?: string | null;
+  filter?: 'all' | 'files' | 'images';
+  senderId?: string | null;
+  limit?: number;
 }
 
 export interface AppendMessageInput {
@@ -189,8 +259,10 @@ export class AppStore {
       groups: [],
       members: [],
       messages: [],
-      settings: { ...DEFAULT_APP_SETTINGS, customAgentFolders: [] },
-      registryScanReport: null
+      settings: normalizeSettings(undefined),
+      registryScanReport: null,
+      bridgeRelays: [],
+      bridgeSessions: {}
     };
 
     if (!this.memoryOnly) {
@@ -320,6 +392,38 @@ export class AppStore {
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS bridge_relays (
+        id TEXT PRIMARY KEY,
+        session_key TEXT NOT NULL,
+        from_agent TEXT NOT NULL,
+        target_provider TEXT NOT NULL,
+        target_agent_id TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        response_text TEXT NOT NULL DEFAULT '',
+        thinking_text TEXT NOT NULL DEFAULT '',
+        tool_events_json TEXT NOT NULL DEFAULT '[]',
+        workspace_path TEXT,
+        sandbox_mode TEXT NOT NULL DEFAULT 'read-only',
+        referenced_files_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'running',
+        latency_ms INTEGER,
+        exit_code INTEGER,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_bridge_relays_created ON bridge_relays(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_bridge_relays_session ON bridge_relays(session_key, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS bridge_sessions (
+        session_key TEXT NOT NULL,
+        target_agent_id TEXT NOT NULL,
+        external_session_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (session_key, target_agent_id)
+      );
     `);
 
     this.migrateSchema();
@@ -379,7 +483,12 @@ export class AppStore {
         members: Array.isArray(parsed.members) ? parsed.members : [],
         messages: Array.isArray(parsed.messages) ? parsed.messages : [],
         settings: normalizeSettings(parsed.settings),
-        registryScanReport: parsed.registryScanReport ?? null
+        registryScanReport: parsed.registryScanReport ?? null,
+        bridgeRelays: Array.isArray(parsed.bridgeRelays) ? parsed.bridgeRelays : [],
+        bridgeSessions:
+          parsed.bridgeSessions && typeof parsed.bridgeSessions === 'object'
+            ? { ...parsed.bridgeSessions }
+            : {}
       };
     } catch {
       // Ignore corrupt JSON snapshot and start fresh
@@ -1546,6 +1655,439 @@ export class AppStore {
   }
 
   // ==========================================================================
+  // Chat Search & Chat Files Index
+  // ==========================================================================
+
+  searchMessages(options: SearchMessagesOptions): SearchMessageHit[] {
+    const query = (options.query ?? '').trim().toLowerCase();
+    const filter = options.filter ?? 'all';
+    const groupId = options.groupId?.trim() || null;
+    const senderId = options.senderId?.trim() || null;
+    const limit = clampInt(options.limit ?? 80, 1, 300, 80);
+
+    // If completely unrestricted and query is empty, still return recent matches for files/images/sender
+    if (!query && filter === 'all' && !senderId) {
+      return [];
+    }
+
+    const groupsMap = new Map(this.listGroups().map((g) => [g.id, g]));
+    let candidates: MessageRecord[];
+
+    if (this.db) {
+      const conds: string[] = [];
+      const params: unknown[] = [];
+      if (groupId) {
+        conds.push('group_id = ?');
+        params.push(groupId);
+      }
+      if (senderId) {
+        conds.push('sender_id = ?');
+        params.push(senderId);
+      }
+      const whereClause = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+      const rows = this.db
+        .prepare(`SELECT * FROM messages ${whereClause} ORDER BY seq DESC LIMIT 2000`)
+        .all(...params);
+      candidates = rows.map((r) => this.rowToMessage(r));
+    } else {
+      candidates = [...this.mem.messages]
+        .filter((m) => (!groupId || m.groupId === groupId) && (!senderId || m.senderId === senderId))
+        .sort((a, b) => b.seq - a.seq);
+    }
+
+    const hits: SearchMessageHit[] = [];
+    for (const msg of candidates) {
+      if (hits.length >= limit) break;
+      const attachments = Array.isArray(msg.metadata?.attachments) ? msg.metadata.attachments : [];
+      const referencedFiles = Array.isArray(msg.metadata?.referencedFiles)
+        ? msg.metadata.referencedFiles
+        : [];
+
+      if (filter === 'images') {
+        const hasImage = attachments.some((a) => a.kind === 'image');
+        if (!hasImage) continue;
+      } else if (filter === 'files') {
+        const hasFile = attachments.length > 0 || referencedFiles.length > 0;
+        if (!hasFile) continue;
+      }
+
+      if (query) {
+        const inContent = msg.content.toLowerCase().includes(query);
+        const inAttachments = attachments.some(
+          (a) =>
+            (a.name && a.name.toLowerCase().includes(query)) ||
+            (a.path && a.path.toLowerCase().includes(query))
+        );
+        const inRefs = referencedFiles.some((p) => p.toLowerCase().includes(query));
+        const inTools = msg.toolEvents.some(
+          (t) =>
+            (t.summary && t.summary.toLowerCase().includes(query)) ||
+            (t.name && t.name.toLowerCase().includes(query))
+        );
+        if (!inContent && !inAttachments && !inRefs && !inTools) continue;
+      }
+
+      const grp = groupsMap.get(msg.groupId);
+      hits.push({
+        message: msg,
+        groupId: msg.groupId,
+        groupName: grp?.name ?? msg.groupId,
+        groupKind: grp?.kind ?? 'group'
+      });
+    }
+
+    return hits;
+  }
+
+  listChatFiles(groupId?: string | null): ChatFileItem[] {
+    const targetGroupId = groupId?.trim() || null;
+    const groupsMap = new Map(this.listGroups().map((g) => [g.id, g]));
+
+    let messages: MessageRecord[];
+    if (this.db) {
+      const rows = targetGroupId
+        ? this.db
+            .prepare('SELECT * FROM messages WHERE group_id = ? ORDER BY seq DESC LIMIT 1000')
+            .all(targetGroupId)
+        : this.db.prepare('SELECT * FROM messages ORDER BY seq DESC LIMIT 1500').all();
+      messages = rows.map((r) => this.rowToMessage(r));
+    } else {
+      messages = [...this.mem.messages]
+        .filter((m) => !targetGroupId || m.groupId === targetGroupId)
+        .sort((a, b) => b.seq - a.seq);
+    }
+
+    const items: ChatFileItem[] = [];
+    for (const msg of messages) {
+      const grp = groupsMap.get(msg.groupId);
+      const groupName = grp?.name ?? msg.groupId;
+      const seenInMsg = new Set<string>();
+
+      const attachments = Array.isArray(msg.metadata?.attachments) ? msg.metadata.attachments : [];
+      attachments.forEach((att, idx) => {
+        if (!att || typeof att.path !== 'string' || !att.path.trim()) return;
+        const normKey = att.path.trim().toLowerCase();
+        if (seenInMsg.has(normKey)) return;
+        seenInMsg.add(normKey);
+
+        const exists = safeExists(att.path);
+        const stat = exists ? safeStat(att.path) : null;
+        const kind: 'file' | 'image' | 'folder' =
+          att.kind === 'folder' || stat?.isDirectory()
+            ? 'folder'
+            : att.kind === 'image' || isImageExt(att.ext || extname(att.name || att.path))
+              ? 'image'
+              : 'file';
+        const name = att.name?.trim() || basename(att.path) || att.path;
+        const ext = kind === 'folder' ? '' : (att.ext || extname(name || att.path)).toLowerCase();
+
+        items.push({
+          id: `${msg.messageId}:att:${idx}`,
+          groupId: msg.groupId,
+          groupName,
+          messageId: msg.messageId,
+          senderType: msg.senderType,
+          senderId: msg.senderId,
+          name,
+          path: att.path,
+          kind,
+          ext,
+          size: att.size ?? (stat && !stat.isDirectory() ? stat.size : null),
+          exists,
+          source: 'attachment',
+          createdAt: msg.createdAt
+        });
+      });
+
+      const referencedFiles = Array.isArray(msg.metadata?.referencedFiles)
+        ? msg.metadata.referencedFiles
+        : [];
+      referencedFiles.forEach((rawPath, idx) => {
+        if (typeof rawPath !== 'string' || !rawPath.trim()) return;
+        const cleaned = rawPath.trim();
+        const normKey = cleaned.toLowerCase();
+        if (seenInMsg.has(normKey)) return;
+        seenInMsg.add(normKey);
+
+        const exists = safeExists(cleaned);
+        const stat = exists ? safeStat(cleaned) : null;
+        const isDir = Boolean(stat?.isDirectory());
+        const name = basename(cleaned) || cleaned;
+        const ext = isDir ? '' : extname(name).toLowerCase();
+        const kind: 'file' | 'image' | 'folder' = isDir
+          ? 'folder'
+          : isImageExt(ext)
+            ? 'image'
+            : 'file';
+
+        items.push({
+          id: `${msg.messageId}:ref:${idx}`,
+          groupId: msg.groupId,
+          groupName,
+          messageId: msg.messageId,
+          senderType: msg.senderType,
+          senderId: msg.senderId,
+          name,
+          path: cleaned,
+          kind,
+          ext,
+          size: stat && !isDir ? stat.size : null,
+          exists,
+          source: 'agent_mention',
+          createdAt: msg.createdAt
+        });
+      });
+    }
+
+    return items;
+  }
+
+  // ==========================================================================
+  // Bridge Relays & Bridge Sessions
+  // ==========================================================================
+
+  private rowToBridgeRelay(row: Record<string, unknown>): BridgeRelayRecord {
+    return {
+      id: String(row.id),
+      sessionKey: String(row.session_key),
+      fromAgent: String(row.from_agent),
+      targetProvider: row.target_provider as CliProviderId,
+      targetAgentId: String(row.target_agent_id),
+      prompt: String(row.prompt ?? ''),
+      responseText: String(row.response_text ?? ''),
+      thinkingText: String(row.thinking_text ?? ''),
+      toolEvents: safeParse<ToolEvent[]>(row.tool_events_json, []),
+      workspacePath: row.workspace_path ? String(row.workspace_path) : null,
+      sandboxMode: (row.sandbox_mode as SandboxMode) || 'read-only',
+      referencedFiles: safeParse<string[]>(row.referenced_files_json, []),
+      status: (row.status as BridgeRelayStatus) || 'running',
+      latencyMs:
+        row.latency_ms === null || row.latency_ms === undefined ? null : Number(row.latency_ms),
+      exitCode:
+        row.exit_code === null || row.exit_code === undefined ? null : Number(row.exit_code),
+      error: row.error ? String(row.error) : null,
+      createdAt: String(row.created_at),
+      finishedAt: row.finished_at ? String(row.finished_at) : null
+    };
+  }
+
+  createBridgeRelay(input: CreateBridgeRelayInput): BridgeRelayRecord {
+    const now = input.createdAt || new Date().toISOString();
+    const record: BridgeRelayRecord = {
+      id: input.id || `relay-${randomUUID().slice(0, 12)}`,
+      sessionKey: input.sessionKey.trim() || 'default',
+      fromAgent: input.fromAgent.trim() || 'harness',
+      targetProvider: input.targetProvider,
+      targetAgentId: input.targetAgentId,
+      prompt: input.prompt,
+      responseText: input.responseText ?? '',
+      thinkingText: input.thinkingText ?? '',
+      toolEvents: input.toolEvents ?? [],
+      workspacePath: input.workspacePath ?? null,
+      sandboxMode: input.sandboxMode ?? 'read-only',
+      referencedFiles: input.referencedFiles ?? [],
+      status: input.status ?? 'running',
+      latencyMs: input.latencyMs ?? null,
+      exitCode: input.exitCode ?? null,
+      error: input.error ?? null,
+      createdAt: now,
+      finishedAt: input.finishedAt ?? null
+    };
+
+    if (this.db) {
+      this.db
+        .prepare(
+          `INSERT INTO bridge_relays (
+            id, session_key, from_agent, target_provider, target_agent_id,
+            prompt, response_text, thinking_text, tool_events_json,
+            workspace_path, sandbox_mode, referenced_files_json, status,
+            latency_ms, exit_code, error, created_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          record.id,
+          record.sessionKey,
+          record.fromAgent,
+          record.targetProvider,
+          record.targetAgentId,
+          record.prompt,
+          record.responseText,
+          record.thinkingText,
+          JSON.stringify(record.toolEvents),
+          record.workspacePath,
+          record.sandboxMode,
+          JSON.stringify(record.referencedFiles),
+          record.status,
+          record.latencyMs,
+          record.exitCode,
+          record.error,
+          record.createdAt,
+          record.finishedAt
+        );
+    } else {
+      this.mem.bridgeRelays = this.mem.bridgeRelays ?? [];
+      this.mem.bridgeRelays.push(record);
+      this.persistJson();
+    }
+
+    return record;
+  }
+
+  updateBridgeRelay(id: string, patch: UpdateBridgeRelayPatch): BridgeRelayRecord | null {
+    const existing = this.getBridgeRelay(id);
+    if (!existing) return null;
+
+    const merged: BridgeRelayRecord = {
+      ...existing,
+      responseText: patch.responseText !== undefined ? patch.responseText : existing.responseText,
+      thinkingText: patch.thinkingText !== undefined ? patch.thinkingText : existing.thinkingText,
+      toolEvents: patch.toolEvents !== undefined ? patch.toolEvents : existing.toolEvents,
+      workspacePath:
+        patch.workspacePath !== undefined ? patch.workspacePath : existing.workspacePath,
+      sandboxMode: patch.sandboxMode !== undefined ? patch.sandboxMode : existing.sandboxMode,
+      referencedFiles:
+        patch.referencedFiles !== undefined ? patch.referencedFiles : existing.referencedFiles,
+      status: patch.status !== undefined ? patch.status : existing.status,
+      latencyMs: patch.latencyMs !== undefined ? patch.latencyMs : existing.latencyMs,
+      exitCode: patch.exitCode !== undefined ? patch.exitCode : existing.exitCode,
+      error: patch.error !== undefined ? patch.error : existing.error,
+      finishedAt: patch.finishedAt !== undefined ? patch.finishedAt : existing.finishedAt
+    };
+
+    if (this.db) {
+      this.db
+        .prepare(
+          `UPDATE bridge_relays
+           SET response_text = ?, thinking_text = ?, tool_events_json = ?,
+               workspace_path = ?, sandbox_mode = ?, referenced_files_json = ?,
+               status = ?, latency_ms = ?, exit_code = ?, error = ?, finished_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          merged.responseText,
+          merged.thinkingText,
+          JSON.stringify(merged.toolEvents),
+          merged.workspacePath,
+          merged.sandboxMode,
+          JSON.stringify(merged.referencedFiles),
+          merged.status,
+          merged.latencyMs,
+          merged.exitCode,
+          merged.error,
+          merged.finishedAt,
+          id
+        );
+    } else {
+      this.mem.bridgeRelays = this.mem.bridgeRelays ?? [];
+      const idx = this.mem.bridgeRelays.findIndex((r) => r.id === id);
+      if (idx !== -1) this.mem.bridgeRelays[idx] = merged;
+      this.persistJson();
+    }
+
+    return merged;
+  }
+
+  getBridgeRelay(id: string): BridgeRelayRecord | null {
+    if (this.db) {
+      const row = this.db.prepare('SELECT * FROM bridge_relays WHERE id = ?').get(id);
+      return row ? this.rowToBridgeRelay(row) : null;
+    }
+    return (this.mem.bridgeRelays ?? []).find((r) => r.id === id) ?? null;
+  }
+
+  listBridgeRelays(limit = 100): BridgeRelayRecord[] {
+    const safeLimit = clampInt(limit, 1, 500, 100);
+    if (this.db) {
+      const rows = this.db
+        .prepare('SELECT * FROM bridge_relays ORDER BY created_at DESC, rowid DESC LIMIT ?')
+        .all(safeLimit);
+      return rows.map((r) => this.rowToBridgeRelay(r));
+    }
+    return [...(this.mem.bridgeRelays ?? [])]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, safeLimit);
+  }
+
+  clearBridgeRelays(): void {
+    if (this.db) {
+      this.db.prepare('DELETE FROM bridge_relays').run();
+    } else {
+      this.mem.bridgeRelays = [];
+      this.persistJson();
+    }
+  }
+
+  getBridgeSession(sessionKey: string, targetAgentId: string): string | null {
+    const key = sessionKey.trim() || 'default';
+    if (this.db) {
+      const row = this.db
+        .prepare(
+          'SELECT external_session_id FROM bridge_sessions WHERE session_key = ? AND target_agent_id = ?'
+        )
+        .get(key, targetAgentId);
+      return row?.external_session_id ? String(row.external_session_id) : null;
+    }
+    return this.mem.bridgeSessions?.[`${key}::${targetAgentId}`] ?? null;
+  }
+
+  setBridgeSession(
+    sessionKey: string,
+    targetAgentId: string,
+    externalSessionId: string | null
+  ): void {
+    const key = sessionKey.trim() || 'default';
+    const cleaned = externalSessionId?.trim() || null;
+
+    if (this.db) {
+      if (!cleaned) {
+        this.db
+          .prepare('DELETE FROM bridge_sessions WHERE session_key = ? AND target_agent_id = ?')
+          .run(key, targetAgentId);
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO bridge_sessions (session_key, target_agent_id, external_session_id, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(session_key, target_agent_id)
+             DO UPDATE SET external_session_id = excluded.external_session_id, updated_at = excluded.updated_at`
+          )
+          .run(key, targetAgentId, cleaned, new Date().toISOString());
+      }
+    } else {
+      this.mem.bridgeSessions = this.mem.bridgeSessions ?? {};
+      const mapKey = `${key}::${targetAgentId}`;
+      if (!cleaned) {
+        delete this.mem.bridgeSessions[mapKey];
+      } else {
+        this.mem.bridgeSessions[mapKey] = cleaned;
+      }
+      this.persistJson();
+    }
+  }
+
+  clearBridgeSessions(sessionKey?: string): void {
+    const key = sessionKey?.trim();
+    if (this.db) {
+      if (key) {
+        this.db.prepare('DELETE FROM bridge_sessions WHERE session_key = ?').run(key);
+      } else {
+        this.db.prepare('DELETE FROM bridge_sessions').run();
+      }
+    } else {
+      if (!this.mem.bridgeSessions) return;
+      if (key) {
+        const prefix = `${key}::`;
+        for (const k of Object.keys(this.mem.bridgeSessions)) {
+          if (k.startsWith(prefix)) delete this.mem.bridgeSessions[k];
+        }
+      } else {
+        this.mem.bridgeSessions = {};
+      }
+      this.persistJson();
+    }
+  }
+
+  // ==========================================================================
   // App Settings & Registry Scan Report
   // ==========================================================================
 
@@ -1679,11 +2221,78 @@ function normalizeCustomFolders(raw: unknown): string[] {
   return out;
 }
 
+const VALID_CLI_PROVIDERS = new Set<CliProviderId>(['codex', 'agy', 'dsh']);
+const IMAGE_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+  '.svg',
+  '.ico',
+  '.avif'
+]);
+
+function isImageExt(ext: string | undefined): boolean {
+  if (!ext) return false;
+  return IMAGE_EXTENSIONS.has(ext.toLowerCase());
+}
+
+function safeExists(targetPath: string): boolean {
+  try {
+    return existsSync(targetPath);
+  } catch {
+    return false;
+  }
+}
+
+function safeStat(targetPath: string) {
+  try {
+    return statSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeProviderList(raw: unknown, fallback: CliProviderId[]): CliProviderId[] {
+  if (!Array.isArray(raw)) return [...fallback];
+  const seen = new Set<CliProviderId>();
+  const out: CliProviderId[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && VALID_CLI_PROVIDERS.has(item as CliProviderId)) {
+      const pid = item as CliProviderId;
+      if (!seen.has(pid)) {
+        seen.add(pid);
+        out.push(pid);
+      }
+    }
+  }
+  return out;
+}
+
 function normalizeSettings(partial: Partial<AppSettings> | undefined): AppSettings {
   const merged = {
     ...DEFAULT_APP_SETTINGS,
     ...(partial ?? {})
   };
+  const appMode: AppMode =
+    merged.appMode === 'bridge' || merged.appMode === 'group'
+      ? merged.appMode
+      : DEFAULT_APP_SETTINGS.appMode;
+  const bridgeLayout: BridgeLayoutMode =
+    merged.bridgeLayout === 'split' ||
+    merged.bridgeLayout === 'monitor_only' ||
+    merged.bridgeLayout === 'harness_full'
+      ? merged.bridgeLayout
+      : DEFAULT_APP_SETTINGS.bridgeLayout;
+  const fileClickAction: FileClickAction =
+    merged.fileClickAction === 'reveal_in_explorer' ||
+    merged.fileClickAction === 'quick_preview' ||
+    merged.fileClickAction === 'open_default'
+      ? merged.fileClickAction
+      : DEFAULT_APP_SETTINGS.fileClickAction;
+
   return {
     ...merged,
     dshNativePassthrough:
@@ -1691,6 +2300,19 @@ function normalizeSettings(partial: Partial<AppSettings> | undefined): AppSettin
         ? Boolean(partial.dshNativePassthrough)
         : DEFAULT_APP_SETTINGS.dshNativePassthrough,
     customAgentFolders: normalizeCustomFolders(merged.customAgentFolders),
-    initialRegistryScanCompleted: Boolean(merged.initialRegistryScanCompleted)
+    initialRegistryScanCompleted: Boolean(merged.initialRegistryScanCompleted),
+    appMode,
+    bridgeLayout,
+    fileClickAction,
+    bridgeRequireApproval: Boolean(merged.bridgeRequireApproval),
+    bridgeEnabledTargets: normalizeProviderList(
+      partial?.bridgeEnabledTargets,
+      DEFAULT_APP_SETTINGS.bridgeEnabledTargets
+    ),
+    bridgeAllowWriteTargets: normalizeProviderList(
+      partial?.bridgeAllowWriteTargets,
+      DEFAULT_APP_SETTINGS.bridgeAllowWriteTargets
+    ),
+    bridgeGlobalDshRegistered: Boolean(merged.bridgeGlobalDshRegistered)
   };
 }

@@ -2,8 +2,13 @@ import { create } from 'zustand';
 import type {
   AgentRecord,
   AgyServerStatus,
+  AppMode,
   AppSettings,
   AppStreamEvent,
+  BridgeAskInput,
+  BridgeLayoutMode,
+  BridgeRelayRecord,
+  BridgeServerInfo,
   CliPingResult,
   CliProviderId,
   CliProviderRecord,
@@ -25,7 +30,19 @@ import type {
 import { truncatePreview } from '../utils/format';
 
 export type NavTab = 'chats' | 'harness' | 'agents' | 'diagnostics' | 'settings';
-export type RightPanelTab = 'quota' | 'info';
+export type RightPanelTab = 'quota' | 'info' | 'files';
+
+export interface FilePreviewTarget {
+  path: string;
+  line?: number | null;
+  endLine?: number | null;
+}
+
+export interface LightboxImageTarget {
+  path: string;
+  name: string;
+  dataUrl?: string;
+}
 
 export interface ToastAction {
   label: string;
@@ -57,7 +74,14 @@ const DEFAULT_SETTINGS: AppSettings = {
   enableLocalDmBridge: true,
   dshNativePassthrough: true,
   customAgentFolders: [],
-  initialRegistryScanCompleted: false
+  initialRegistryScanCompleted: false,
+  appMode: 'group',
+  bridgeLayout: 'split',
+  fileClickAction: 'reveal_in_explorer',
+  bridgeRequireApproval: false,
+  bridgeEnabledTargets: ['codex', 'agy'],
+  bridgeAllowWriteTargets: [],
+  bridgeGlobalDshRegistered: false
 };
 
 function getBridge() {
@@ -124,6 +148,16 @@ interface AppState {
   harnessStatus: HarnessServerStatus;
   harnessSessions: HarnessSessionEntry[];
   harnessSessionsLoading: boolean;
+
+  // Phase 6: Bridge Mode & File UI State
+  bridgeInfo: BridgeServerInfo | null;
+  bridgeRelays: BridgeRelayRecord[];
+  bridgeAsking: boolean;
+  filePreviewTarget: FilePreviewTarget | null;
+  lightboxImage: LightboxImageTarget | null;
+  chatSearchOpen: boolean;
+  forwardAttachments: MessageAttachment[] | null;
+  highlightedMessageId: string | null;
 
   agents: AgentRecord[];
   groups: GroupWithDetails[];
@@ -238,6 +272,30 @@ interface AppState {
   openHarnessTab: () => void;
   loadHarnessSessions: (workspacePath?: string | null) => Promise<HarnessSessionEntry[]>;
 
+  // Phase 6: Dual Mode, Bridge Mode & WeChat File Actions
+  setAppMode: (mode: AppMode) => Promise<void>;
+  setBridgeLayout: (layout: BridgeLayoutMode) => Promise<void>;
+  refreshBridge: () => Promise<void>;
+  bridgeAsk: (input: BridgeAskInput) => Promise<BridgeRelayRecord | null>;
+  bridgeApprove: (
+    relayId: string,
+    options?: { alwaysAllowTarget?: boolean }
+  ) => Promise<void>;
+  bridgeReject: (relayId: string, reason?: string) => Promise<void>;
+  bridgeAbort: (relayId: string) => Promise<void>;
+  bridgeStopAll: () => Promise<void>;
+  bridgeClearRelays: () => Promise<void>;
+  bridgeSetGlobalDshRegistered: (enabled: boolean) => Promise<void>;
+  openFilePreview: (target: FilePreviewTarget) => void;
+  closeFilePreview: () => void;
+  openLightbox: (img: LightboxImageTarget) => void;
+  closeLightbox: () => void;
+  setChatSearchOpen: (open: boolean) => void;
+  setForwardAttachments: (atts: MessageAttachment[] | null) => void;
+  jumpToMessage: (groupId: string, messageId: string) => Promise<void>;
+  attachPathsToGroup: (groupId: string, paths: string[]) => Promise<MessageAttachment[]>;
+  revealInExplorer: (targetPath: string) => Promise<void>;
+
   // Native Dialogs
   pickDirectory: (defaultPath?: string) => Promise<string | null>;
   pickFiles: (options?: {
@@ -285,6 +343,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   harnessSessions: [],
   harnessSessionsLoading: false,
 
+  bridgeInfo: null,
+  bridgeRelays: [],
+  bridgeAsking: false,
+  filePreviewTarget: null,
+  lightboxImage: null,
+  chatSearchOpen: false,
+  forwardAttachments: null,
+  highlightedMessageId: null,
+
   agents: [],
   groups: [],
   activeGroupId: null,
@@ -313,6 +380,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     let receivedCheckAllEvent = false;
     let receivedRegistryScanEvent = false;
+    let receivedBridgeStatusEvent = false;
     const liveUpdatedProviderIds = new Set<string>();
 
     const unsubscribe = api.onStreamEvent((event) => {
@@ -322,6 +390,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         liveUpdatedProviderIds.add(event.provider.id);
       } else if (event.type === 'cli.registry_scan_updated') {
         receivedRegistryScanEvent = true;
+      } else if (event.type === 'bridge.status_updated') {
+        receivedBridgeStatusEvent = true;
       }
       get().handleStreamEvent(event);
     });
@@ -333,9 +403,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         agents,
         groups,
         activeRuns,
-        bridgeInfo,
+        dmBridgeInfo,
         registryScan,
-        harnessStatus
+        harnessStatus,
+        bridgeInfo,
+        bridgeRelays
       ] = await Promise.all([
         api.app.getSettings().catch(() => DEFAULT_SETTINGS),
         api.cli.listProviders().catch(() => []),
@@ -344,7 +416,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         api.chat.getActiveRuns().catch(() => ({} as Record<string, string[]>)),
         api.dm?.getBridgeInfo().catch(() => null) ?? Promise.resolve(null),
         api.cli?.getRegistryScan?.().catch(() => null) ?? Promise.resolve(null),
-        api.harness?.getStatus?.().catch(() => null) ?? Promise.resolve(null)
+        api.harness?.getStatus?.().catch(() => null) ?? Promise.resolve(null),
+        api.bridge?.getInfo?.().catch(() => null) ?? Promise.resolve(null),
+        api.bridge?.listRelays?.(80).catch(() => []) ?? Promise.resolve([])
       ]);
 
       const settings: AppSettings = {
@@ -352,7 +426,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...rawSettings,
         customAgentFolders: Array.isArray(rawSettings?.customAgentFolders)
           ? rawSettings.customAgentFolders
-          : []
+          : [],
+        bridgeEnabledTargets: Array.isArray(rawSettings?.bridgeEnabledTargets)
+          ? rawSettings.bridgeEnabledTargets
+          : DEFAULT_SETTINGS.bridgeEnabledTargets,
+        bridgeAllowWriteTargets: Array.isArray(rawSettings?.bridgeAllowWriteTargets)
+          ? rawSettings.bridgeAllowWriteTargets
+          : DEFAULT_SETTINGS.bridgeAllowWriteTargets
       };
       applyThemeClass(settings.theme);
 
@@ -379,6 +459,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         const nextRegistryReport = receivedRegistryScanEvent
           ? state.registryScanReport
           : (registryScan ?? state.registryScanReport);
+        const nextBridgeInfo = receivedBridgeStatusEvent
+          ? state.bridgeInfo
+          : (bridgeInfo ?? state.bridgeInfo);
+
+        // Merge any live relays streamed while Promise.all was in flight
+        const existingRelayIds = new Set(state.bridgeRelays.map((r) => r.id));
+        const nextBridgeRelays =
+          state.bridgeRelays.length > 0
+            ? [
+                ...state.bridgeRelays,
+                ...bridgeRelays.filter((r) => !existingRelayIds.has(r.id))
+              ]
+            : bridgeRelays;
 
         const preferredDefault =
           mergedGroups.find((g) => g.id === 'group-default')?.id ?? mergedGroups[0]?.id ?? null;
@@ -388,11 +481,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           initialized: true,
           settings,
           quotaPanelOpen: settings.quotaPanelOpen ?? true,
-          dmBridgeInfo: bridgeInfo,
+          dmBridgeInfo,
           providers: nextProviders,
           cliCheckingAll: nextCliCheckingAll,
           registryScanReport: nextRegistryReport,
           ...(harnessStatus ? { harnessStatus } : {}),
+          bridgeInfo: nextBridgeInfo,
+          bridgeRelays: nextBridgeRelays,
           agents,
           groups: mergedGroups,
           activeGroupId: resolvedGroupId
@@ -465,6 +560,70 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       case 'harness.status_updated': {
         set({ harnessStatus: event.status });
+        break;
+      }
+
+      case 'bridge.relay_created': {
+        set((state) => {
+          const exists = state.bridgeRelays.some((r) => r.id === event.relay.id);
+          const nextRelays = exists
+            ? state.bridgeRelays.map((r) => (r.id === event.relay.id ? event.relay : r))
+            : [event.relay, ...state.bridgeRelays].slice(0, 120);
+          return { bridgeRelays: nextRelays };
+        });
+        if (event.relay.status === 'pending_approval' && get().settings.appMode !== 'bridge') {
+          get().pushToast(
+            'warning',
+            `主控 Harness 请求通过桥接调用 ${event.relay.targetProvider.toUpperCase()}，等待审批`,
+            {
+              label: '前往桥接模式',
+              onClick: () => {
+                void get().setAppMode('bridge');
+              }
+            }
+          );
+        }
+        break;
+      }
+
+      case 'bridge.relay_stream': {
+        const { relayId, deltaKind, text, replace, tool } = event;
+        set((state) => {
+          const idx = state.bridgeRelays.findIndex((r) => r.id === relayId);
+          if (idx === -1) return state;
+          const next = [...state.bridgeRelays];
+          const curr = next[idx];
+          if (deltaKind === 'text' && text !== undefined) {
+            next[idx] = { ...curr, responseText: replace ? text : curr.responseText + text };
+          } else if (deltaKind === 'thinking' && text !== undefined) {
+            next[idx] = { ...curr, thinkingText: replace ? text : curr.thinkingText + text };
+          } else if (deltaKind === 'tool' && tool) {
+            next[idx] = { ...curr, toolEvents: upsertToolEvent(curr.toolEvents, tool) };
+          }
+          return { bridgeRelays: next };
+        });
+        break;
+      }
+
+      case 'bridge.relay_updated': {
+        set((state) => {
+          const exists = state.bridgeRelays.some((r) => r.id === event.relay.id);
+          const nextRelays = exists
+            ? state.bridgeRelays.map((r) => (r.id === event.relay.id ? event.relay : r))
+            : [event.relay, ...state.bridgeRelays].slice(0, 120);
+          return { bridgeRelays: nextRelays };
+        });
+        break;
+      }
+
+      case 'bridge.status_updated': {
+        set((state) => ({
+          bridgeInfo: event.info,
+          settings: {
+            ...state.settings,
+            bridgeGlobalDshRegistered: event.info.globalDshRegistered
+          }
+        }));
         break;
       }
 
@@ -705,10 +864,17 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   toggleRightPanelTab: (tab) =>
     set((state) => {
-      const nextTab = tab ?? (state.rightPanelTab === 'quota' ? 'info' : 'quota');
-      return nextTab === 'quota'
-        ? { rightPanelTab: 'quota', groupDrawerOpen: false }
-        : { rightPanelTab: 'info', groupDrawerOpen: true };
+      const nextTab: RightPanelTab =
+        tab ??
+        (state.rightPanelTab === 'quota'
+          ? 'info'
+          : state.rightPanelTab === 'info'
+            ? 'files'
+            : 'quota');
+      if (nextTab === 'quota') {
+        return { rightPanelTab: 'quota', groupDrawerOpen: false, quotaPanelOpen: true };
+      }
+      return { rightPanelTab: nextTab, groupDrawerOpen: true };
     }),
 
   setQuotaPanelOpen: async (open) => {
@@ -1563,6 +1729,229 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch {
       set({ harnessSessionsLoading: false });
       return [];
+    }
+  },
+
+  setAppMode: async (mode) => {
+    await get().updateSettings({ appMode: mode });
+    if (mode === 'bridge') {
+      void get().refreshBridge();
+      const layout = get().settings.bridgeLayout;
+      const st = get().harnessStatus.state;
+      if (layout !== 'monitor_only' && (st === 'stopped' || st === 'error')) {
+        void get().startHarness({ syncPlugins: true });
+      }
+    }
+  },
+
+  setBridgeLayout: async (layout) => {
+    await get().updateSettings({ bridgeLayout: layout });
+    if (layout !== 'monitor_only') {
+      const st = get().harnessStatus.state;
+      if (st === 'stopped' || st === 'error') {
+        void get().startHarness({ syncPlugins: true });
+      }
+    }
+  },
+
+  refreshBridge: async () => {
+    const api = getBridge();
+    if (!api?.bridge) return;
+    try {
+      const [info, relays] = await Promise.all([
+        api.bridge.getInfo().catch(() => null),
+        api.bridge.listRelays(80).catch(() => null)
+      ]);
+      set((state) => ({
+        ...(info ? { bridgeInfo: info } : {}),
+        ...(relays ? { bridgeRelays: relays } : {})
+      }));
+    } catch {
+      // ignore
+    }
+  },
+
+  bridgeAsk: async (input) => {
+    const api = getBridge();
+    if (!api?.bridge) return null;
+    set({ bridgeAsking: true });
+    try {
+      const relay = await api.bridge.ask(input);
+      set((state) => {
+        const exists = state.bridgeRelays.some((r) => r.id === relay.id);
+        return {
+          bridgeAsking: false,
+          bridgeRelays: exists
+            ? state.bridgeRelays.map((r) => (r.id === relay.id ? relay : r))
+            : [relay, ...state.bridgeRelays].slice(0, 120)
+        };
+      });
+      return relay;
+    } catch (err) {
+      set({ bridgeAsking: false });
+      get().pushToast(
+        'error',
+        `桥接传话失败: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return null;
+    }
+  },
+
+  bridgeApprove: async (relayId, options) => {
+    const api = getBridge();
+    if (!api?.bridge) return;
+    try {
+      await api.bridge.approve(relayId, options);
+      if (options?.alwaysAllowTarget) {
+        const freshSettings = await api.app.getSettings().catch(() => null);
+        if (freshSettings) {
+          set({ settings: { ...DEFAULT_SETTINGS, ...freshSettings } });
+        }
+      }
+    } catch (err) {
+      get().pushToast('error', `放行失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  },
+
+  bridgeReject: async (relayId, reason) => {
+    const api = getBridge();
+    if (!api?.bridge) return;
+    try {
+      await api.bridge.reject(relayId, reason);
+      get().pushToast('info', '已拒绝该次桥接调用');
+    } catch (err) {
+      get().pushToast('error', `拒绝失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  },
+
+  bridgeAbort: async (relayId) => {
+    const api = getBridge();
+    if (!api?.bridge) return;
+    try {
+      await api.bridge.abort(relayId);
+      get().pushToast('warning', '已中止该条桥接传话');
+    } catch (err) {
+      get().pushToast('error', `中止失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  },
+
+  bridgeStopAll: async () => {
+    const api = getBridge();
+    if (!api?.bridge) return;
+    try {
+      const { abortedCount } = await api.bridge.stopAll();
+      get().pushToast(
+        'warning',
+        abortedCount > 0 ? `已中断 ${abortedCount} 条运行中的桥接传话` : '当前无运行中的桥接传话'
+      );
+    } catch (err) {
+      get().pushToast('error', `中断失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  },
+
+  bridgeClearRelays: async () => {
+    const api = getBridge();
+    if (!api?.bridge) return;
+    try {
+      await api.bridge.clearRelays();
+      set({ bridgeRelays: [] });
+      get().pushToast('info', '已清空桥接传话历史');
+    } catch (err) {
+      get().pushToast('error', `清空失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  },
+
+  bridgeSetGlobalDshRegistered: async (enabled) => {
+    const api = getBridge();
+    if (!api?.bridge) return;
+    try {
+      const res = await api.bridge.setGlobalDshRegistered(enabled);
+      if (res.ok) {
+        set((state) => ({
+          settings: { ...state.settings, bridgeGlobalDshRegistered: res.registered },
+          bridgeInfo: state.bridgeInfo
+            ? { ...state.bridgeInfo, globalDshRegistered: res.registered }
+            : state.bridgeInfo
+        }));
+        get().pushToast(
+          'success',
+          res.registered
+            ? `已注册到全局 ~/.dsh/cordis.patch.yml${res.backupPath ? '（已自动备份）' : ''}`
+            : '已从全局 ~/.dsh/cordis.patch.yml 安全移除桥接 MCP'
+        );
+      } else {
+        get().pushToast('error', res.error || '更新全局 DSH 配置失败');
+      }
+    } catch (err) {
+      get().pushToast(
+        'error',
+        `更新全局 DSH 配置失败: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  },
+
+  openFilePreview: (target) => set({ filePreviewTarget: target }),
+  closeFilePreview: () => set({ filePreviewTarget: null }),
+  openLightbox: (img) => set({ lightboxImage: img }),
+  closeLightbox: () => set({ lightboxImage: null }),
+  setChatSearchOpen: (open) => set({ chatSearchOpen: open }),
+  setForwardAttachments: (atts) => set({ forwardAttachments: atts }),
+
+  jumpToMessage: async (groupId, messageId) => {
+    set({ chatSearchOpen: false });
+    if (get().settings.appMode !== 'group') {
+      await get().setAppMode('group');
+    }
+    if (get().activeGroupId !== groupId || get().activeTab !== 'chats') {
+      await get().selectGroup(groupId);
+    }
+    set({ highlightedMessageId: messageId });
+    setTimeout(() => {
+      if (get().highlightedMessageId === messageId) {
+        set({ highlightedMessageId: null });
+      }
+    }, 2600);
+  },
+
+  attachPathsToGroup: async (groupId, paths) => {
+    const cleaned = paths.filter(Boolean);
+    if (cleaned.length === 0) return [];
+    const api = getBridge();
+    if (!api?.files?.inspectPaths) {
+      const fallback: MessageAttachment[] = cleaned.map((p) => {
+        const parts = p.replace(/[\\/]+$/, '').split(/[\\/]/);
+        const name = parts[parts.length - 1] || p;
+        const ext = name.includes('.') ? name.split('.').pop()?.toLowerCase() : undefined;
+        const isImg = Boolean(ext && ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'].includes(ext));
+        return { name, path: p, kind: isImg ? 'image' : 'file', ext };
+      });
+      get().addAttachments(groupId, fallback);
+      return fallback;
+    }
+    try {
+      const inspected = await api.files.inspectPaths(cleaned);
+      if (inspected.length > 0) {
+        get().addAttachments(groupId, inspected);
+      }
+      return inspected;
+    } catch (err) {
+      get().pushToast('error', `解析文件失败: ${err instanceof Error ? err.message : String(err)}`);
+      return [];
+    }
+  },
+
+  revealInExplorer: async (targetPath) => {
+    const api = getBridge();
+    if (!api?.files?.revealInExplorer) return;
+    try {
+      const res = await api.files.revealInExplorer(targetPath);
+      if (!res.ok) {
+        get().pushToast('warning', res.error || '无法在文件管理器中定位该路径');
+      } else if (res.fallbackParent) {
+        get().pushToast('info', '原文件已移动或删除，已为您定位到上级目录');
+      }
+    } catch (err) {
+      get().pushToast('error', `定位失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   },
 

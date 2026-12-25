@@ -18,6 +18,7 @@ import type {
 import { useAppStore } from '../store/useAppStore';
 import { AgentAvatar, STATUS_LABEL } from './AgentAvatar';
 import { GroupInfoDrawer } from './GroupInfoDrawer';
+import { ChatFilesDrawer } from './ChatFilesDrawer';
 import { formatCountdown, formatListTime, formatResetClock } from '../utils/format';
 
 interface AgentQuotaSidebarProps {
@@ -65,11 +66,21 @@ export const AgentQuotaSidebar: React.FC<AgentQuotaSidebarProps> = ({ group, ope
   const refreshQuotas = useAppStore((s) => s.refreshQuotas);
   const openDirect = useAppStore((s) => s.openDirect);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const openFilePreview = useAppStore((s) => s.openFilePreview);
+  const openLightbox = useAppStore((s) => s.openLightbox);
+  const setForwardAttachments = useAppStore((s) => s.setForwardAttachments);
+  const attachPathsToGroup = useAppStore((s) => s.attachPathsToGroup);
+  const pushToast = useAppStore((s) => s.pushToast);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const activeTab: 'quota' | 'info' =
-    groupDrawerOpen || rightPanelTab === 'info' ? 'info' : 'quota';
+  const activeTab: 'quota' | 'info' | 'files' =
+    rightPanelTab === 'files'
+      ? 'files'
+      : groupDrawerOpen || rightPanelTab === 'info'
+        ? 'info'
+        : 'quota';
+  const activeTabIndex = activeTab === 'quota' ? 0 : activeTab === 'info' ? 1 : 2;
   const isDirect = group.kind === 'direct';
 
   const providerMap = useMemo(() => {
@@ -123,15 +134,15 @@ export const AgentQuotaSidebar: React.FC<AgentQuotaSidebarProps> = ({ group, ope
     <aside
       aria-hidden={!open}
       className={`wx-panel-slide flex h-full shrink-0 flex-col select-none ${
-        open ? 'w-[272px] border-l opacity-100' : 'w-0 border-l-0 opacity-0 pointer-events-none'
+        open ? 'w-[286px] border-l opacity-100' : 'w-0 border-l-0 opacity-0 pointer-events-none'
       }`}
       style={{
         backgroundColor: 'var(--wx-drawer-bg)',
         borderColor: 'var(--wx-border)'
       }}
     >
-      <div className="flex h-full w-[272px] shrink-0 flex-col overflow-hidden">
-      {/* Shared Top Bar: [额度监控 | 群聊详情/私聊详情] + actions */}
+      <div className="flex h-full w-[286px] shrink-0 flex-col overflow-hidden">
+      {/* Shared Top Bar: [额度 | 详情 | 文件] + actions */}
       <div
         className="flex h-[56px] shrink-0 items-center justify-between gap-1.5 border-b px-2.5"
         style={{
@@ -140,39 +151,50 @@ export const AgentQuotaSidebar: React.FC<AgentQuotaSidebarProps> = ({ group, ope
         }}
       >
         <div
-          className="relative grid min-w-0 flex-1 grid-cols-2 rounded-md p-0.5"
+          className="relative grid min-w-0 flex-1 grid-cols-3 rounded-md p-0.5"
           style={{ backgroundColor: 'var(--wx-search-bg)' }}
         >
           <span
             aria-hidden
-            className="pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 w-[calc((100%-4px)/2)] rounded-[4px] shadow-sm transition-transform duration-200"
+            className="pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 w-[calc((100%-4px)/3)] rounded-[4px] shadow-sm transition-transform duration-200"
             style={{
               backgroundColor: 'var(--wx-card-bg)',
               transitionTimingFunction: 'var(--wx-ease-out)',
-              transform: `translateX(${activeTab === 'quota' ? 0 : 100}%)`
+              transform: `translateX(${activeTabIndex * 100}%)`
             }}
           />
           <button
             type="button"
             onClick={() => toggleRightPanelTab('quota')}
-            className={`relative z-10 truncate rounded-[4px] px-2 py-1 text-[11.5px] font-medium transition-colors duration-200 cursor-pointer ${
+            className={`relative z-10 truncate rounded-[4px] px-1.5 py-1 text-[11.5px] font-medium transition-colors duration-200 cursor-pointer ${
               activeTab === 'quota'
                 ? 'text-[#07C160]'
                 : 'text-[var(--wx-text-secondary)] hover:text-[var(--wx-text-primary)]'
             }`}
           >
-            额度监控
+            额度
           </button>
           <button
             type="button"
             onClick={() => toggleRightPanelTab('info')}
-            className={`relative z-10 truncate rounded-[4px] px-2 py-1 text-[11.5px] font-medium transition-colors duration-200 cursor-pointer ${
+            className={`relative z-10 truncate rounded-[4px] px-1.5 py-1 text-[11.5px] font-medium transition-colors duration-200 cursor-pointer ${
               activeTab === 'info'
                 ? 'text-[#07C160]'
                 : 'text-[var(--wx-text-secondary)] hover:text-[var(--wx-text-primary)]'
             }`}
           >
-            {isDirect ? '私聊详情' : '群聊详情'}
+            {isDirect ? '私聊' : '详情'}
+          </button>
+          <button
+            type="button"
+            onClick={() => toggleRightPanelTab('files')}
+            className={`relative z-10 truncate rounded-[4px] px-1.5 py-1 text-[11.5px] font-medium transition-colors duration-200 cursor-pointer ${
+              activeTab === 'files'
+                ? 'text-[#07C160]'
+                : 'text-[var(--wx-text-secondary)] hover:text-[var(--wx-text-primary)]'
+            }`}
+          >
+            文件
           </button>
         </div>
 
@@ -214,6 +236,25 @@ export const AgentQuotaSidebar: React.FC<AgentQuotaSidebarProps> = ({ group, ope
       {activeTab === 'info' ? (
         <div key="info" className="wx-view-enter flex min-h-0 flex-1 flex-col overflow-hidden">
           <GroupInfoDrawer group={group} embedded />
+        </div>
+      ) : activeTab === 'files' ? (
+        <div key="files" className="wx-view-enter flex min-h-0 flex-1 flex-col overflow-hidden">
+          <ChatFilesDrawer
+            embedded
+            groupId={group.id}
+            groupName={group.name}
+            workspacePath={group.workspacePath}
+            onPreview={(path) => openFilePreview({ path })}
+            onOpenLightbox={(item) => openLightbox(item)}
+            onForward={(att) => setForwardAttachments([att])}
+            onAttachPath={(path) => {
+              void attachPathsToGroup(group.id, [path]).then((added) => {
+                if (added.length > 0) {
+                  pushToast('success', `已将 ${added[0].name} 附带到输入框`);
+                }
+              });
+            }}
+          />
         </div>
       ) : (
         <div key="quota" className="wx-view-enter flex min-h-0 flex-1 flex-col overflow-hidden">

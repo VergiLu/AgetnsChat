@@ -11,16 +11,23 @@ import {
   Ban,
   Play,
   Wrench,
-  FileText,
-  Image as ImageIcon,
   Sparkles,
   Mail,
   Bell,
   MessageSquare
 } from 'lucide-react';
-import type { AgentRecord, CliProviderRecord, MessageRecord } from '@shared/types';
+import type {
+  AgentRecord,
+  CliProviderRecord,
+  MessageAttachment,
+  MessageRecord,
+  ResolvedFileTarget
+} from '@shared/types';
 import { AgentAvatar, STATUS_LABEL } from './AgentAvatar';
 import { MarkdownContent } from './MarkdownContent';
+import { FileCard } from './FileCard';
+import { FileTraceChip } from './FileTraceChip';
+import { extractFileRefsFromToolEvents } from '../utils/file-paths';
 import { copyToClipboard, formatLatency, truncatePreview } from '../utils/format';
 
 interface MessageBubbleProps {
@@ -31,14 +38,20 @@ interface MessageBubbleProps {
   repliedSenderName?: string;
   mentionNames: string[];
   otherMembers: AgentRecord[];
+  workspacePath?: string | null;
   isDirect?: boolean;
   animateEnter?: boolean;
+  highlighted?: boolean;
   onQuoteReply: (msg: MessageRecord) => void;
   onAskOtherComment: (msg: MessageRecord, targetAgent?: AgentRecord) => void;
   onViewRawLog: (msg: MessageRecord) => void;
   onContinueDiscussion: (extraTurns: number) => void;
   onOpenDirect?: (agentId: string) => void;
   onJumpToGroup?: (groupId: string) => void;
+  onPreviewFile?: (path: string, line?: number | null, endLine?: number | null) => void;
+  onOpenLightbox?: (attachment: MessageAttachment) => void;
+  onForwardAttachment?: (attachment: MessageAttachment) => void;
+  onAttachPath?: (path: string) => void;
 }
 
 interface ContextMenuPos {
@@ -54,14 +67,20 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   repliedSenderName,
   mentionNames,
   otherMembers,
+  workspacePath = null,
   isDirect = false,
   animateEnter = false,
+  highlighted = false,
   onQuoteReply,
   onAskOtherComment,
   onViewRawLog,
   onContinueDiscussion,
   onOpenDirect,
-  onJumpToGroup
+  onJumpToGroup,
+  onPreviewFile,
+  onOpenLightbox,
+  onForwardAttachment,
+  onAttachPath
 }) => {
   const isStreaming = message.status === 'streaming';
   const hasActivity = Boolean(message.thinkingText?.trim()) || (message.toolEvents?.length ?? 0) > 0;
@@ -69,6 +88,47 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   const [copied, setCopied] = useState(false);
   const [menuPos, setMenuPos] = useState<ContextMenuPos | null>(null);
   const [avatarPopoverOpen, setAvatarPopoverOpen] = useState(false);
+  const [toolFileTargets, setToolFileTargets] = useState<ResolvedFileTarget[]>([]);
+
+  // Extract & resolve file paths touched by toolEvents for 1-click Explorer trace
+  const toolFileRaws = useMemo(() => {
+    if (!message.toolEvents || message.toolEvents.length === 0) return [] as string[];
+    const refs = extractFileRefsFromToolEvents(message.toolEvents);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const r of refs) {
+      if (r.raw && !seen.has(r.raw)) {
+        seen.add(r.raw);
+        out.push(r.raw);
+      }
+    }
+    return out.slice(0, 16);
+  }, [message.toolEvents]);
+
+  useEffect(() => {
+    const api = typeof window !== 'undefined' ? window.agentChat?.files : undefined;
+    if (!api?.resolvePaths || toolFileRaws.length === 0) {
+      setToolFileTargets([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .resolvePaths(toolFileRaws, workspacePath)
+      .then((res) => {
+        if (cancelled || !Array.isArray(res)) return;
+        const unique = new Map<string, ResolvedFileTarget>();
+        for (const t of res) {
+          if (t.exists && t.resolvedPath) {
+            unique.set(t.resolvedPath.toLowerCase(), t);
+          }
+        }
+        setToolFileTargets(Array.from(unique.values()));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [toolFileRaws, workspacePath]);
 
   useEffect(() => {
     if (!menuPos) return;
@@ -179,23 +239,19 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
     );
   };
 
-  const renderAttachments = () => {
+  const renderAttachments = (cardVariant: 'user' | 'agent') => {
     if (attachments.length === 0) return null;
     return (
-      <div className="mt-1.5 flex flex-wrap gap-1.5">
+      <div className="mt-2 flex flex-wrap gap-2">
         {attachments.map((att) => (
-          <div
+          <FileCard
             key={att.path}
-            title={att.path}
-            className="inline-flex items-center gap-1 rounded bg-black/10 dark:bg-white/10 px-2 py-0.5 text-[11px]"
-          >
-            {att.kind === 'image' ? (
-              <ImageIcon className="h-3 w-3 shrink-0" />
-            ) : (
-              <FileText className="h-3 w-3 shrink-0" />
-            )}
-            <span className="max-w-[180px] truncate">{att.name}</span>
-          </div>
+            attachment={att}
+            variant={cardVariant}
+            onOpenLightbox={onOpenLightbox}
+            onPreview={(path) => onPreviewFile?.(path)}
+            onForward={onForwardAttachment}
+          />
         ))}
       </div>
     );
@@ -205,14 +261,22 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   if (isUser) {
     return (
       <div
-        className={`${animateEnter ? 'wx-msg-enter-right ' : ''}group my-3 flex justify-end gap-2.5 px-5`}
+        data-message-id={message.messageId}
+        className={`${animateEnter ? 'wx-msg-enter-right ' : ''}${highlighted ? 'wx-msg-highlight ' : ''}group my-3 flex justify-end gap-2.5 px-5 py-0.5`}
         onContextMenu={openContextMenu}
       >
         <div className="flex max-w-[74%] flex-col items-end">
           <div className="wx-bubble-right rounded-[6px] px-3.5 py-2.5 shadow-sm">
             {renderQuoteBlock()}
-            <MarkdownContent content={message.content} mentionNames={mentionNames} variant="user" />
-            {renderAttachments()}
+            <MarkdownContent
+              content={message.content}
+              mentionNames={mentionNames}
+              variant="user"
+              workspacePath={workspacePath}
+              onPreviewFile={onPreviewFile}
+              onAttachPath={onAttachPath}
+            />
+            {renderAttachments('user')}
           </div>
 
           {/* Hover actions */}
@@ -264,7 +328,8 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
 
   return (
     <div
-      className={`${animateEnter ? 'wx-msg-enter-left ' : ''}group my-3 flex items-start gap-2.5 px-5`}
+      data-message-id={message.messageId}
+      className={`${animateEnter ? 'wx-msg-enter-left ' : ''}${highlighted ? 'wx-msg-highlight ' : ''}group my-3 flex items-start gap-2.5 px-5 py-0.5`}
       onContextMenu={openContextMenu}
     >
       <div className="relative mt-0.5 shrink-0">
@@ -494,6 +559,21 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       </div>
                     )}
 
+                    {toolFileTargets.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        <span className="text-[10px] text-[var(--wx-text-muted)]">读写文件:</span>
+                        {toolFileTargets.map((ft) => (
+                          <FileTraceChip
+                            key={ft.resolvedPath || ft.rawText}
+                            target={ft}
+                            compact
+                            onPreview={onPreviewFile}
+                            onAttachPath={onAttachPath}
+                          />
+                        ))}
+                      </div>
+                    )}
+
                     {message.thinkingText?.trim() && (
                       <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-[var(--wx-text-secondary)]">
                         {message.thinkingText}
@@ -516,6 +596,9 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 content={message.content}
                 mentionNames={mentionNames}
                 variant="agent"
+                workspacePath={workspacePath}
+                onPreviewFile={onPreviewFile}
+                onAttachPath={onAttachPath}
               />
               {isStreaming && <span className="wx-stream-cursor" />}
             </div>
@@ -526,7 +609,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
             </div>
           ) : null}
 
-          {renderAttachments()}
+          {renderAttachments('agent')}
 
           {/* Error / Aborted Notice */}
           {message.status === 'error' && (

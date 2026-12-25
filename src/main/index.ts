@@ -12,11 +12,18 @@ import {
   type NativeImage
 } from 'electron';
 import { IPC_CHANNELS, type AppStreamEvent } from '../shared/types';
+import {
+  BridgeHttpServer,
+  BridgeRelayEngine,
+  resolveBridgeCliScriptPath,
+  resolveBridgeMcpScriptPath
+} from './bridge/index';
 import { ChatOrchestrator } from './chat/index';
 import {
   CliManager,
   HarnessWebManager,
   getInstallerScanSnapshotPath,
+  isGlobalDshBridgeMcpRegistered,
   QuotaPoller
 } from './cli/index';
 import { AppStore } from './db/store';
@@ -33,6 +40,8 @@ let dmService: DirectMessageService | null = null;
 let dmBridge: DmBridgeServer | null = null;
 let quotaPoller: QuotaPoller | null = null;
 let harnessManager: HarnessWebManager | null = null;
+let bridgeRelay: BridgeRelayEngine | null = null;
+let bridgeHttp: BridgeHttpServer | null = null;
 let activeGroupId: string | null = 'group-default';
 let isQuitting = false;
 
@@ -271,6 +280,7 @@ function createTray(appIcon: NativeImage): Tray | null {
         label: '急停全部 Agent',
         click: () => {
           orchestrator?.stopAll();
+          bridgeRelay?.stopAll();
         }
       },
       { type: 'separator' },
@@ -523,20 +533,99 @@ app.whenReady().then(() => {
     onError: () => {}
   });
 
+  const bridgeMcpScriptPath = resolveBridgeMcpScriptPath();
+  const bridgeCliScriptPath = resolveBridgeCliScriptPath();
+
+  // Sync persisted bridgeGlobalDshRegistered setting with actual ~/.dsh/cordis.patch.yml state
+  const detectedGlobalDsh = isGlobalDshBridgeMcpRegistered();
+  if (initialSettings.bridgeGlobalDshRegistered !== detectedGlobalDsh) {
+    store.updateSettings({ bridgeGlobalDshRegistered: detectedGlobalDsh });
+  }
+
+  bridgeRelay = new BridgeRelayEngine({
+    store,
+    getAdapter: (providerId) => cliManager?.getAdapter(providerId),
+    getProvider: (providerId) => cliManager?.getProvider(providerId) ?? null,
+    emit: broadcastEvent,
+    mcpScriptPath: bridgeMcpScriptPath,
+    cliScriptPath: bridgeCliScriptPath,
+    isGlobalDshRegistered: () => isGlobalDshBridgeMcpRegistered(),
+    onRelayFinished: (providerId) => {
+      void cliManager?.refreshQuotas(providerId).catch(() => {});
+    },
+    onNotifyUser: (payload) => {
+      if (!dmService) return { ok: false, error: 'DM service unavailable' };
+      try {
+        const res = dmService.deliverAgentDm({
+          agentId: payload.fromAgent || 'agent-dsh',
+          providerId: 'dsh',
+          content: payload.message,
+          title: payload.title ?? '桥接模式提醒',
+          priority: payload.priority ?? 'normal',
+          origin: {
+            kind: 'bridge_push',
+            title: payload.title ?? '桥接模式提醒',
+            priority: payload.priority ?? 'normal'
+          }
+        });
+        return {
+          ok: true,
+          groupId: res.group.id,
+          messageId: res.message.messageId
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err)
+        };
+      }
+    },
+    getExtraEnv: ({ targetAgentId }) => {
+      const env: Record<string, string> = {};
+      if (store?.getSettings().enableLocalDmBridge && dmBridge) {
+        Object.assign(env, dmBridge.getSubprocessEnv(targetAgentId));
+      }
+      if (bridgeHttp) {
+        Object.assign(env, bridgeHttp.getSubprocessEnv());
+      }
+      return Object.keys(env).length > 0 ? env : undefined;
+    }
+  });
+
+  bridgeHttp = new BridgeHttpServer({
+    dataDir,
+    engine: bridgeRelay,
+    mcpScriptPath: bridgeMcpScriptPath,
+    cliScriptPath: bridgeCliScriptPath
+  });
+
+  void bridgeHttp.start().catch((err) => {
+    broadcastEvent({
+      type: 'system.notice',
+      level: 'warning',
+      text: `桥接模式本地服务启动失败: ${err instanceof Error ? err.message : String(err)}`
+    });
+  });
+
   harnessManager = new HarnessWebManager({
     getDshProvider: () => cliManager?.getProvider('dsh') ?? null,
     ensureDshChecked: () => (cliManager ? cliManager.checkOne('dsh') : Promise.resolve(null)),
-    emit: broadcastEvent
+    emit: broadcastEvent,
+    bridgeMcpScriptPath,
+    dataDir
   });
 
   registerIpcHandlers({
     store,
+    dataDir,
     cliManager,
     orchestrator,
     dmService,
     dmBridge,
     quotaPoller,
     harnessManager,
+    bridgeRelay,
+    bridgeHttp,
     setActiveGroupId: (gid) => {
       activeGroupId = gid;
     },
@@ -624,6 +713,16 @@ app.on('before-quit', () => {
   isQuitting = true;
   try {
     quotaPoller?.stop();
+  } catch {
+    // ignore
+  }
+  try {
+    bridgeRelay?.stopAll();
+  } catch {
+    // ignore
+  }
+  try {
+    void bridgeHttp?.stop().catch(() => {});
   } catch {
     // ignore
   }

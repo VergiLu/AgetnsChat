@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
 import {
   IPC_CHANNELS,
   type AppStreamEvent,
@@ -78,6 +78,49 @@ const api: WindowAgentChatAPI = {
     listSessions: (workspacePath) =>
       ipcRenderer.invoke(IPC_CHANNELS.HARNESS_LIST_SESSIONS, workspacePath),
     syncProfiles: () => ipcRenderer.invoke(IPC_CHANNELS.HARNESS_SYNC_PROFILES)
+  },
+
+  files: {
+    getPathForFile: (file) => {
+      try {
+        return webUtils.getPathForFile(file) || '';
+      } catch {
+        return '';
+      }
+    },
+    inspectPaths: (paths) => ipcRenderer.invoke(IPC_CHANNELS.FILES_INSPECT_PATHS, paths),
+    resolvePaths: (rawPaths, workspacePath) =>
+      ipcRenderer.invoke(IPC_CHANNELS.FILES_RESOLVE_PATHS, rawPaths, workspacePath),
+    revealInExplorer: (targetPath) =>
+      ipcRenderer.invoke(IPC_CHANNELS.FILES_REVEAL_IN_EXPLORER, targetPath),
+    openFile: (targetPath) => ipcRenderer.invoke(IPC_CHANNELS.FILES_OPEN_FILE, targetPath),
+    saveAs: (sourcePath, defaultName) =>
+      ipcRenderer.invoke(IPC_CHANNELS.FILES_SAVE_AS, sourcePath, defaultName),
+    saveClipboardImage: (dataUrl, ext) =>
+      ipcRenderer.invoke(IPC_CHANNELS.FILES_SAVE_CLIPBOARD_IMAGE, dataUrl, ext),
+    readPreview: (targetPath, options) =>
+      ipcRenderer.invoke(IPC_CHANNELS.FILES_READ_PREVIEW, targetPath, options),
+    listDir: (dirPath, options) =>
+      ipcRenderer.invoke(IPC_CHANNELS.FILES_LIST_DIR, dirPath, options),
+    listChatFiles: (groupId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.FILES_LIST_CHAT_FILES, groupId),
+    searchMessages: (options) =>
+      ipcRenderer.invoke(IPC_CHANNELS.FILES_SEARCH_MESSAGES, options),
+    forwardFiles: (input) => ipcRenderer.invoke(IPC_CHANNELS.FILES_FORWARD_FILES, input)
+  },
+
+  bridge: {
+    getInfo: () => ipcRenderer.invoke(IPC_CHANNELS.BRIDGE_GET_INFO),
+    listRelays: (limit) => ipcRenderer.invoke(IPC_CHANNELS.BRIDGE_LIST_RELAYS, limit),
+    ask: (input) => ipcRenderer.invoke(IPC_CHANNELS.BRIDGE_ASK, input),
+    approve: (relayId, options) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BRIDGE_APPROVE, relayId, options),
+    reject: (relayId, reason) => ipcRenderer.invoke(IPC_CHANNELS.BRIDGE_REJECT, relayId, reason),
+    abort: (relayId) => ipcRenderer.invoke(IPC_CHANNELS.BRIDGE_ABORT, relayId),
+    stopAll: () => ipcRenderer.invoke(IPC_CHANNELS.BRIDGE_STOP_ALL),
+    clearRelays: () => ipcRenderer.invoke(IPC_CHANNELS.BRIDGE_CLEAR_RELAYS),
+    setGlobalDshRegistered: (enabled) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BRIDGE_SET_GLOBAL_DSH_REGISTERED, enabled)
   },
 
   chat: {

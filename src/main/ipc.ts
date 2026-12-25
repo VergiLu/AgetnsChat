@@ -1,22 +1,27 @@
-import { writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, statSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import {
   IPC_CHANNELS,
   type AgyServerStatus,
   type AppSettings,
   type AppStreamEvent,
+  type BridgeAskInput,
   type ChatMode,
   type CliProviderId,
   type CreateAgentInput,
   type CreateGroupInput,
+  type MessageAttachment,
   type MessageRecord,
   type SendMessageInput,
   type UpdateAgentInput,
   type UpdateGroupInput
 } from '../shared/types';
+import type { BridgeHttpServer, BridgeRelayEngine } from './bridge/index';
 import type { ChatOrchestrator } from './chat/index';
 import {
   listHarnessSessions,
+  registerGlobalDshBridgeMcp,
   type CliManager,
   type HarnessWebManager,
   type QuotaPoller
@@ -24,15 +29,27 @@ import {
 import type { AppStore } from './db/store';
 import type { DmBridgeServer } from './dm/bridge-server';
 import type { DirectMessageService } from './dm/dm-service';
+import {
+  inspectDroppedPaths,
+  listDirectoryEntries,
+  parseRawFileTarget,
+  readFilePreview,
+  resolveFilePaths,
+  revealPathInExplorer,
+  saveClipboardImage
+} from './files/index';
 
 export interface IpcDependencies {
   store: AppStore;
+  dataDir: string;
   cliManager: CliManager;
   orchestrator: ChatOrchestrator;
   dmService: DirectMessageService;
   dmBridge: DmBridgeServer;
   quotaPoller: QuotaPoller;
   harnessManager?: HarnessWebManager;
+  bridgeRelay: BridgeRelayEngine;
+  bridgeHttp: BridgeHttpServer;
   setActiveGroupId: (groupId: string | null) => void;
   getMainWindow: () => BrowserWindow | null;
   emit: (event: AppStreamEvent) => void;
@@ -48,12 +65,15 @@ const CHAT_MODE_LABELS: Record<ChatMode, string> = {
 export function registerIpcHandlers(deps: IpcDependencies): void {
   const {
     store,
+    dataDir,
     cliManager,
     orchestrator,
     dmService,
     dmBridge,
     quotaPoller,
     harnessManager,
+    bridgeRelay,
+    bridgeHttp,
     setActiveGroupId,
     getMainWindow,
     emit
@@ -576,6 +596,240 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
       headlessPlugins: synced.headlessPlugins
     };
   });
+
+  // ==========================================================================
+  // WeChat File Access, Preview, Explorer Tracing & Forwarding
+  // ==========================================================================
+
+  ipcMain.handle(IPC_CHANNELS.FILES_INSPECT_PATHS, (_event, paths: string[]) => {
+    return inspectDroppedPaths(Array.isArray(paths) ? paths : [], {
+      generateImagePreview: true,
+      source: 'drop'
+    });
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.FILES_RESOLVE_PATHS,
+    (_event, rawPaths: string[], workspacePath?: string | null) => {
+      return resolveFilePaths(Array.isArray(rawPaths) ? rawPaths : [], workspacePath ?? null);
+    }
+  );
+
+  ipcMain.handle(IPC_CHANNELS.FILES_REVEAL_IN_EXPLORER, (_event, targetPath: string) => {
+    return revealPathInExplorer(String(targetPath || ''), {
+      showItemInFolder: (p) => shell.showItemInFolder(p)
+    });
+  });
+
+  ipcMain.handle(IPC_CHANNELS.FILES_OPEN_FILE, async (_event, targetPath: string) => {
+    const raw = String(targetPath || '').trim();
+    if (!raw) return { ok: false, error: '路径为空' };
+    const parsed = parseRawFileTarget(raw);
+    const cleaned = parsed.pathPart || raw;
+    if (!existsSync(cleaned)) {
+      return { ok: false, error: '目标文件不存在' };
+    }
+    try {
+      const errMsg = await shell.openPath(cleaned);
+      if (errMsg) return { ok: false, error: errMsg };
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.FILES_SAVE_AS,
+    async (_event, sourcePath: string, defaultName?: string) => {
+      const raw = String(sourcePath || '').trim();
+      const parsed = parseRawFileTarget(raw);
+      const cleaned = parsed.pathPart || raw;
+      if (!cleaned || !existsSync(cleaned)) {
+        return { canceled: true, error: '源文件不存在' };
+      }
+      try {
+        if (statSync(cleaned).isDirectory()) {
+          return { canceled: true, error: '暂不支持将文件夹直接另存为单个文件' };
+        }
+      } catch {
+        return { canceled: true, error: '无法读取源文件状态' };
+      }
+
+      const win = getMainWindow();
+      const saveOptions: Electron.SaveDialogOptions = {
+        title: '另存为',
+        defaultPath: defaultName?.trim() || basename(cleaned)
+      };
+      const res = win
+        ? await dialog.showSaveDialog(win, saveOptions)
+        : await dialog.showSaveDialog(saveOptions);
+      if (res.canceled || !res.filePath) {
+        return { canceled: true };
+      }
+
+      try {
+        copyFileSync(cleaned, res.filePath);
+        return { canceled: false, filePath: res.filePath };
+      } catch (err) {
+        return {
+          canceled: false,
+          error: err instanceof Error ? err.message : String(err)
+        };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.FILES_SAVE_CLIPBOARD_IMAGE,
+    (_event, dataUrl: string, ext?: string) => {
+      return saveClipboardImage(dataDir, String(dataUrl || ''), ext);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.FILES_READ_PREVIEW,
+    (_event, targetPath: string, options?: { maxBytes?: number }) => {
+      return readFilePreview(String(targetPath || ''), options);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.FILES_LIST_DIR,
+    (_event, dirPath: string, options?: { showHidden?: boolean }) => {
+      return listDirectoryEntries(String(dirPath || ''), options);
+    }
+  );
+
+  ipcMain.handle(IPC_CHANNELS.FILES_LIST_CHAT_FILES, (_event, groupId?: string | null) => {
+    return store.listChatFiles(groupId ?? null);
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.FILES_SEARCH_MESSAGES,
+    (
+      _event,
+      options: {
+        query: string;
+        groupId?: string | null;
+        filter?: 'all' | 'files' | 'images';
+        senderId?: string | null;
+        limit?: number;
+      }
+    ) => {
+      return store.searchMessages(options ?? { query: '' });
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.FILES_FORWARD_FILES,
+    (
+      _event,
+      input: {
+        targetGroupIds: string[];
+        attachments: MessageAttachment[];
+        note?: string;
+      }
+    ) => {
+      const targetGroupIds = Array.from(
+        new Set((input?.targetGroupIds ?? []).filter((id) => typeof id === 'string' && id.trim()))
+      );
+      const rawAtts = Array.isArray(input?.attachments) ? input.attachments : [];
+      if (targetGroupIds.length === 0 || rawAtts.length === 0) {
+        return { ok: false, sentCount: 0 };
+      }
+
+      const forwardedAttachments: MessageAttachment[] = rawAtts.map((att) => ({
+        ...att,
+        source: 'forward'
+      }));
+      const note = input?.note?.trim() || '';
+      const defaultContent =
+        note ||
+        `[转发文件] ${forwardedAttachments.map((a) => a.name).join('、')}`;
+
+      let sentCount = 0;
+      for (const groupId of targetGroupIds) {
+        const group = store.getGroup(groupId);
+        if (!group) continue;
+        const { completion } = orchestrator.sendMessage({
+          groupId,
+          content: defaultContent,
+          attachments: forwardedAttachments
+        });
+        emitGroupUpdated(groupId);
+        void completion
+          .catch((err) => {
+            emit({
+              type: 'system.notice',
+              groupId,
+              level: 'error',
+              text: `转发文件后编排异常: ${err instanceof Error ? err.message : String(err)}`
+            });
+          })
+          .finally(() => {
+            emitGroupUpdated(groupId);
+          });
+        sentCount++;
+      }
+
+      return { ok: sentCount > 0, sentCount };
+    }
+  );
+
+  // ==========================================================================
+  // Bridge Mode (Primary Harness <-> Downstream CLIs)
+  // ==========================================================================
+
+  ipcMain.handle(IPC_CHANNELS.BRIDGE_GET_INFO, () => {
+    return bridgeHttp.getInfo();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.BRIDGE_LIST_RELAYS, (_event, limit?: number) => {
+    return bridgeRelay.listRelays(limit);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.BRIDGE_ASK, async (_event, input: BridgeAskInput) => {
+    return bridgeRelay.ask(input);
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.BRIDGE_APPROVE,
+    (_event, relayId: string, options?: { alwaysAllowTarget?: boolean }) => {
+      return bridgeRelay.approve(relayId, options);
+    }
+  );
+
+  ipcMain.handle(IPC_CHANNELS.BRIDGE_REJECT, (_event, relayId: string, reason?: string) => {
+    return bridgeRelay.reject(relayId, reason);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.BRIDGE_ABORT, (_event, relayId: string) => {
+    return bridgeRelay.abort(relayId);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.BRIDGE_STOP_ALL, () => {
+    return bridgeRelay.stopAll();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.BRIDGE_CLEAR_RELAYS, () => {
+    return bridgeRelay.clearRelays();
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.BRIDGE_SET_GLOBAL_DSH_REGISTERED,
+    (_event, enabled: boolean) => {
+      const res = registerGlobalDshBridgeMcp(Boolean(enabled), {
+        bridgeMcpScriptPath: bridgeHttp.mcpScriptPath,
+        bridgeDataDir: dataDir
+      });
+      store.updateSettings({ bridgeGlobalDshRegistered: res.registered });
+      bridgeRelay.emitStatusUpdated();
+      return res;
+    }
+  );
 
   // ==========================================================================
   // Chat Messages & Orchestration

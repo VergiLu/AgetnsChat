@@ -7,8 +7,13 @@ import { buildDshArgs, supportsDshV03Flags } from '../../src/main/cli/adapters/d
 import {
   AGENTSCHAT_HEADLESS_PROFILE,
   AGENTSCHAT_WEB_PROFILE,
+  BRIDGE_MCP_MARKER_BEGIN,
+  BRIDGE_MCP_MARKER_END,
   decodeDshWorkspaceSlug,
+  isGlobalDshBridgeMcpRegistered,
   listHarnessSessions,
+  registerGlobalDshBridgeMcp,
+  resolveBridgeMcpScriptPath,
   syncHarnessProfiles
 } from '../../src/main/cli/harness-service';
 import type { AgentRecord, GroupMemberRecord, GroupRecord, MessageRecord } from '../../src/shared/types';
@@ -277,5 +282,131 @@ describe('DeepSeek Harness profile sync, 0.3.x flags, sessions & native passthro
 
     expect(built.prompt).toBe('帮我分析当前目录的 package.json');
     expect(built.prompt).not.toContain('[1对1私聊任务');
+  });
+
+  it('idempotently injects mcp-agentschat-bridge into agentschat-web and agentschat-headless without mutating desktop', () => {
+    const fakeHome = makeTempDir('agentschat-dsh-bridge-sync-');
+    const dshHome = join(fakeHome, '.dsh');
+    const desktopDir = join(dshHome, 'profiles', 'desktop');
+    mkdirSync(desktopDir, { recursive: true });
+
+    const originalPkg = JSON.stringify({
+      name: 'dsh-profile-desktop',
+      private: true,
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-desktop-host'] } }
+    });
+    const originalPatch = [
+      '- id: agent-default-model',
+      '  name: "@deepseek-ai/dsh-agent-default-model"',
+      '  config:',
+      '    provider: deepseek-account',
+      '    model: deepseek-flash'
+    ].join('\n');
+
+    writeFileSync(join(desktopDir, 'package.json'), originalPkg, 'utf8');
+    writeFileSync(join(desktopDir, 'cordis.patch.yml'), originalPatch, 'utf8');
+
+    const mcpScript = 'D:\\Agents\\AgentsChat\\resources\\bin\\agentschat-bridge-mcp.mjs';
+    const dataDir = 'C:\\Users\\Tester\\AppData\\Roaming\\AgentsChat\\data';
+
+    const first = syncHarnessProfiles({ DSH_HOME: dshHome }, fakeHome, {
+      bridgeMcpScriptPath: mcpScript,
+      bridgeDataDir: dataDir,
+      nodeCommand: 'node'
+    });
+    const second = syncHarnessProfiles({ DSH_HOME: dshHome }, fakeHome, {
+      bridgeMcpScriptPath: mcpScript,
+      bridgeDataDir: dataDir,
+      nodeCommand: 'node'
+    });
+
+    expect(first.bridgeMcpInjected).toBe(true);
+    expect(second.bridgeMcpInjected).toBe(true);
+
+    const webPatch = readFileSync(join(dshHome, 'profiles', AGENTSCHAT_WEB_PROFILE, 'cordis.patch.yml'), 'utf8');
+    const hlPatch = readFileSync(join(dshHome, 'profiles', AGENTSCHAT_HEADLESS_PROFILE, 'cordis.patch.yml'), 'utf8');
+
+    for (const patch of [webPatch, hlPatch]) {
+      expect(patch.split(BRIDGE_MCP_MARKER_BEGIN).length - 1).toBe(1);
+      expect(patch.split(BRIDGE_MCP_MARKER_END).length - 1).toBe(1);
+      expect(patch).toContain('id: mcp-agentschat-bridge');
+      expect(patch).toContain('serverName: agentschat_bridge');
+      expect(patch).toContain(JSON.stringify(mcpScript));
+      expect(patch).toContain(`AGENTSCHAT_DATA_DIR: ${JSON.stringify(dataDir)}`);
+      expect(patch).not.toMatch(/^\[\]/m);
+    }
+
+    // Desktop profile untouched
+    expect(readFileSync(join(desktopDir, 'cordis.patch.yml'), 'utf8')).toBe(originalPatch);
+  });
+
+  it('safely registers and losslessly unregisters global ~/.dsh/cordis.patch.yml with .bak backup preserving mcp-codegraph', () => {
+    const fakeHome = makeTempDir('agentschat-dsh-global-');
+    const dshHome = join(fakeHome, '.dsh');
+    mkdirSync(dshHome, { recursive: true });
+
+    const existingGlobalPatch = [
+      '- insert:',
+      '    - id: mcp-codegraph',
+      "      name: '@deepseek-ai/dsh-mcp-client'",
+      '      config:',
+      '        serverName: codegraph',
+      '        transport: stdio',
+      '        command: codegraph',
+      '        args:',
+      '          - serve',
+      '          - --mcp'
+    ].join('\n');
+
+    const globalPatchPath = join(dshHome, 'cordis.patch.yml');
+    writeFileSync(globalPatchPath, `${existingGlobalPatch}\n`, 'utf8');
+
+    expect(isGlobalDshBridgeMcpRegistered({ DSH_HOME: dshHome }, fakeHome)).toBe(false);
+
+    const reg = registerGlobalDshBridgeMcp(true, {
+      env: { DSH_HOME: dshHome },
+      homeDir: fakeHome,
+      bridgeMcpScriptPath: 'D:\\Agents\\AgentsChat\\resources\\bin\\agentschat-bridge-mcp.mjs',
+      nodeCommand: 'node'
+    });
+    expect(reg.ok).toBe(true);
+    expect(reg.registered).toBe(true);
+    expect(reg.backupPath).toBe(`${globalPatchPath}.bak`);
+    expect(existsSync(`${globalPatchPath}.bak`)).toBe(true);
+    expect(readFileSync(`${globalPatchPath}.bak`, 'utf8')).toBe(`${existingGlobalPatch}\n`);
+    expect(isGlobalDshBridgeMcpRegistered({ DSH_HOME: dshHome }, fakeHome)).toBe(true);
+
+    // Re-registering stays idempotent (exactly 1 marker block)
+    registerGlobalDshBridgeMcp(true, {
+      env: { DSH_HOME: dshHome },
+      homeDir: fakeHome,
+      bridgeMcpScriptPath: 'D:\\Agents\\AgentsChat\\resources\\bin\\agentschat-bridge-mcp.mjs',
+      nodeCommand: 'node'
+    });
+    const afterReg = readFileSync(globalPatchPath, 'utf8');
+    expect(afterReg.split(BRIDGE_MCP_MARKER_BEGIN).length - 1).toBe(1);
+    expect(afterReg).toContain('id: mcp-codegraph');
+    expect(afterReg).toContain('id: mcp-agentschat-bridge');
+
+    // Unregistering cleanly restores exact original mcp-codegraph block
+    const unreg = registerGlobalDshBridgeMcp(false, {
+      env: { DSH_HOME: dshHome },
+      homeDir: fakeHome
+    });
+    expect(unreg.ok).toBe(true);
+    expect(unreg.registered).toBe(false);
+    expect(isGlobalDshBridgeMcpRegistered({ DSH_HOME: dshHome }, fakeHome)).toBe(false);
+    expect(readFileSync(globalPatchPath, 'utf8')).toBe(`${existingGlobalPatch}\n`);
+  });
+
+  it('resolves bridge MCP script path in packaged resourcesPath before dev fallback', () => {
+    const packaged = 'C:\\Program Files\\AgentsChat\\resources\\bin\\agentschat-bridge-mcp.mjs';
+    expect(
+      resolveBridgeMcpScriptPath({
+        resourcesPath: 'C:\\Program Files\\AgentsChat\\resources',
+        cwd: 'D:\\Agents\\AgentsChat',
+        isFile: (p) => p.toLowerCase() === packaged.toLowerCase()
+      })
+    ).toBe(packaged);
   });
 });

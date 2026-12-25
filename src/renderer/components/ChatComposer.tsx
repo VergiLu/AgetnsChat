@@ -7,7 +7,8 @@ import {
   X,
   Users,
   FileText,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Folder
 } from 'lucide-react';
 import type {
   AgentRecord,
@@ -20,6 +21,7 @@ import type {
 import { useAppStore } from '../store/useAppStore';
 import { AgentAvatar, STATUS_LABEL } from './AgentAvatar';
 import { getFolderBasename, truncatePreview } from '../utils/format';
+import { formatFileSize } from '../utils/file-paths';
 
 interface ChatComposerProps {
   group: GroupWithDetails;
@@ -47,7 +49,6 @@ const MODE_HINT: Record<GroupWithDetails['chatMode'], (maxTurns: number) => stri
   pipeline: () => '流水线接力 · 按成员角色顺序交棒产出'
 };
 
-const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg']);
 const EMPTY_ATTACHMENTS: MessageAttachment[] = [];
 
 export const ChatComposer: React.FC<ChatComposerProps> = ({
@@ -62,7 +63,11 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const setReplyTo = useAppStore((s) => s.setReplyTo);
   const attachments = useAppStore((s) => s.attachmentsByGroup[group.id] ?? EMPTY_ATTACHMENTS);
   const addAttachments = useAppStore((s) => s.addAttachments);
+  const attachPathsToGroup = useAppStore((s) => s.attachPathsToGroup);
   const removeAttachment = useAppStore((s) => s.removeAttachment);
+  const openFilePreview = useAppStore((s) => s.openFilePreview);
+  const openLightbox = useAppStore((s) => s.openLightbox);
+  const pushToast = useAppStore((s) => s.pushToast);
   const sendMessage = useAppStore((s) => s.sendMessage);
   const resetSessions = useAppStore((s) => s.resetSessions);
   const updateGroup = useAppStore((s) => s.updateGroup);
@@ -226,16 +231,56 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const handleAttachFiles = async () => {
     const paths = await pickFiles({ title: '选择要附带的文件或图片', multi: true });
     if (paths.length === 0) return;
-    const mapped: MessageAttachment[] = paths.map((p) => {
-      const name = getFolderBasename(p);
-      const ext = name.split('.').pop()?.toLowerCase() || '';
-      return {
-        name,
-        path: p,
-        kind: IMAGE_EXTS.has(ext) ? 'image' : 'file'
+    await attachPathsToGroup(group.id, paths);
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+
+    // 1. Check for pasted files copied from Windows Explorer
+    const pastedFiles = Array.from(dt.files || []);
+    const diskPaths = pastedFiles
+      .map((f) => window.agentChat?.files?.getPathForFile?.(f) || '')
+      .filter(Boolean);
+
+    if (diskPaths.length > 0) {
+      e.preventDefault();
+      void attachPathsToGroup(group.id, diskPaths).then((added) => {
+        if (added.length > 0) {
+          pushToast('success', `已粘贴 ${added.length} 个文件到发送栏`);
+        }
+      });
+      return;
+    }
+
+    // 2. Check for pasted screenshot / clipboard image data
+    const items = Array.from(dt.items || []);
+    const imageItem = items.find((it) => it.kind === 'file' && it.type.startsWith('image/'));
+    if (imageItem) {
+      const blob = imageItem.getAsFile();
+      if (!blob) return;
+      e.preventDefault();
+      const mimeExt = imageItem.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+        if (!dataUrl || !window.agentChat?.files?.saveClipboardImage) return;
+        void window.agentChat.files
+          .saveClipboardImage(dataUrl, mimeExt)
+          .then((att) => {
+            addAttachments(group.id, [att]);
+            pushToast('success', `已粘贴截图 ${att.name}`);
+          })
+          .catch((err) => {
+            pushToast(
+              'error',
+              `保存粘贴图片失败: ${err instanceof Error ? err.message : String(err)}`
+            );
+          });
       };
-    });
-    addAttachments(group.id, mapped);
+      reader.readAsDataURL(blob);
+    }
   };
 
   const canSend = Boolean(draft.trim()) || attachments.length > 0;
@@ -391,31 +436,59 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
       {/* Attachments Preview Row */}
       {attachments.length > 0 && (
-        <div className="mx-4 mb-1.5 flex flex-wrap gap-1.5">
+        <div className="mx-4 mb-1.5 flex flex-wrap gap-2">
           {attachments.map((att) => (
-            <span
+            <div
               key={att.path}
               title={att.path}
-              className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11.5px] text-[var(--wx-text-primary)]"
+              className="group inline-flex items-center gap-2 rounded-md border px-2 py-1 text-[11.5px] text-[var(--wx-text-primary)] shadow-sm"
               style={{
                 borderColor: 'var(--wx-border-strong)',
                 backgroundColor: 'var(--wx-card-bg)'
               }}
             >
-              {att.kind === 'image' ? (
-                <ImageIcon className="h-3.5 w-3.5 text-[#07C160]" />
-              ) : (
-                <FileText className="h-3.5 w-3.5 text-sky-500" />
-              )}
-              <span className="max-w-[160px] truncate">{att.name}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (att.kind === 'image') {
+                    openLightbox({ path: att.path, name: att.name, dataUrl: att.previewDataUrl });
+                  } else {
+                    openFilePreview({ path: att.path });
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {att.kind === 'image' && att.previewDataUrl ? (
+                  <img
+                    src={att.previewDataUrl}
+                    alt={att.name}
+                    className="h-7 w-7 rounded object-cover"
+                  />
+                ) : att.kind === 'image' ? (
+                  <ImageIcon className="h-3.5 w-3.5 text-[#07C160]" />
+                ) : att.kind === 'folder' ? (
+                  <Folder className="h-3.5 w-3.5 text-amber-500" />
+                ) : (
+                  <FileText className="h-3.5 w-3.5 text-sky-500" />
+                )}
+                <div className="flex flex-col items-start text-left">
+                  <span className="max-w-[160px] truncate leading-tight">{att.name}</span>
+                  {att.size != null && att.kind !== 'folder' && (
+                    <span className="text-[9.5px] text-[var(--wx-text-muted)]">
+                      {formatFileSize(att.size)}
+                    </span>
+                  )}
+                </div>
+              </button>
               <button
                 type="button"
                 onClick={() => removeAttachment(group.id, att.path)}
-                className="text-[var(--wx-text-muted)] hover:text-rose-500 cursor-pointer"
+                className="rounded p-0.5 text-[var(--wx-text-muted)] hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer"
+                title="移除附件"
               >
                 <X className="h-3 w-3" />
               </button>
-            </span>
+            </div>
           ))}
         </div>
       )}
@@ -428,6 +501,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           value={draft}
           onChange={handleChange}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
           onClick={(e) =>
             detectMentionTrigger(
               e.currentTarget.value,
@@ -436,8 +510,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           }
           placeholder={
             isDirect
-              ? `直接给 ${directAgent?.name || group.name} 发送任务（无需 @）...`
-              : '输入消息，键入 @ 提及群内 Agent（如 @Codex @AGY @DSH）...'
+              ? `直接给 ${directAgent?.name || group.name} 发送任务（支持拖拽文件 / Ctrl+V 贴图）...`
+              : '输入消息，键入 @ 提及成员（支持拖拽文件/文件夹、Ctrl+V 贴图）...'
           }
           className="max-h-[160px] min-h-[68px] w-full resize-none bg-transparent py-1 text-[13.5px] leading-relaxed text-[var(--wx-text-primary)] placeholder:text-[var(--wx-text-muted)] focus:outline-none"
         />

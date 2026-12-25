@@ -8,10 +8,19 @@ import {
   BellRing,
   Copy,
   Check,
-  Send
+  Send,
+  FolderSearch,
+  Link2
 } from 'lucide-react';
+import type { FileClickAction } from '@shared/types';
 import { useAppStore } from '../store/useAppStore';
 import { copyToClipboard } from '../utils/format';
+
+const FILE_CLICK_ACTION_OPTIONS: Array<{ value: FileClickAction; label: string }> = [
+  { value: 'reveal_in_explorer', label: '定位到 Windows 文件管理器（推荐）' },
+  { value: 'quick_preview', label: '站内快速预览代码（高亮行号）' },
+  { value: 'open_default', label: '使用系统默认程序打开' }
+];
 
 const QUOTA_INTERVAL_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 30, label: '每 30 秒' },
@@ -25,6 +34,8 @@ export const SettingsPanel: React.FC = () => {
   const dmBridgeInfo = useAppStore((s) => s.dmBridgeInfo);
   const setTheme = useAppStore((s) => s.setTheme);
   const updateSettings = useAppStore((s) => s.updateSettings);
+  const setAppMode = useAppStore((s) => s.setAppMode);
+  const bridgeSetGlobalDshRegistered = useAppStore((s) => s.bridgeSetGlobalDshRegistered);
   const loadDmBridgeInfo = useAppStore((s) => s.loadDmBridgeInfo);
   const sendTestDm = useAppStore((s) => s.sendTestDm);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -208,6 +219,103 @@ export const SettingsPanel: React.FC = () => {
             />
           </section>
 
+          {/* File Traceability & Dual-Mode (Bridge Mode) Settings */}
+          <section
+            className="wx-card space-y-4 rounded-lg border p-5 text-xs"
+            style={{
+              backgroundColor: 'var(--wx-card-bg)',
+              borderColor: 'var(--wx-border)'
+            }}
+          >
+            <div className="flex items-center gap-2">
+              <FolderSearch className="h-4 w-4 text-[#07C160]" />
+              <h2 className="text-sm font-semibold text-[var(--wx-text-primary)]">
+                文件溯源与双模式设置
+              </h2>
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="font-medium text-[var(--wx-text-primary)]">
+                  左键点击正文文件路径时的默认行为
+                </div>
+                <div className="text-[11px] text-[var(--wx-text-muted)]">
+                  右键菜单始终提供定位、站内预览、默认打开与复制路径
+                </div>
+              </div>
+              <select
+                value={settings.fileClickAction}
+                onChange={(e) =>
+                  updateSettings({ fileClickAction: e.target.value as FileClickAction })
+                }
+                className="rounded-md border bg-[var(--wx-card-bg)] px-2.5 py-1.5 text-xs text-[var(--wx-text-primary)] focus:border-[#07C160] focus:outline-none"
+                style={{ borderColor: 'var(--wx-border-strong)' }}
+              >
+                {FILE_CLICK_ACTION_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div
+              className="flex items-center justify-between gap-4 border-t pt-3.5"
+              style={{ borderColor: 'var(--wx-border)' }}
+            >
+              <div>
+                <div className="flex items-center gap-1.5 font-medium text-[var(--wx-text-primary)]">
+                  <Link2 className="h-3.5 w-3.5 text-[#07C160]" />
+                  <span>当前工作模式</span>
+                </div>
+                <div className="text-[11px] text-[var(--wx-text-muted)]">
+                  在微信多 Agent 群聊模式与主控 DeepSeek Harness 桥接模式间自由切换
+                </div>
+              </div>
+              <div
+                className="flex items-center rounded-md p-0.5"
+                style={{ backgroundColor: 'var(--wx-search-bg)' }}
+              >
+                <button
+                  type="button"
+                  onClick={() => void setAppMode('group')}
+                  className={`rounded-[4px] px-3 py-1 text-xs font-medium cursor-pointer ${
+                    settings.appMode === 'group'
+                      ? 'bg-[var(--wx-card-bg)] text-[#07C160] shadow-sm'
+                      : 'text-[var(--wx-text-secondary)]'
+                  }`}
+                >
+                  群聊模式
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void setAppMode('bridge')}
+                  className={`rounded-[4px] px-3 py-1 text-xs font-medium cursor-pointer ${
+                    settings.appMode === 'bridge'
+                      ? 'bg-[var(--wx-card-bg)] text-[#07C160] shadow-sm'
+                      : 'text-[var(--wx-text-secondary)]'
+                  }`}
+                >
+                  桥接模式
+                </button>
+              </div>
+            </div>
+
+            <SettingToggleRow
+              title="桥接模式开启严格人工审批闸门"
+              description="开启后，主控 Harness 每次通过桥接调用 Codex / AGY 前都需要你手动点击放行（关闭时仅写入请求需审批）"
+              checked={settings.bridgeRequireApproval}
+              onChange={(v) => updateSettings({ bridgeRequireApproval: v })}
+            />
+
+            <SettingToggleRow
+              title="同步注册桥接 MCP 到全局 ~/.dsh/cordis.patch.yml"
+              description="供外部独立打开的 DeepSeek Harness 桌面客户端直连桥接（开启前自动创建 .bak 备份，关闭一键移除）"
+              checked={settings.bridgeGlobalDshRegistered}
+              onChange={(v) => void bridgeSetGlobalDshRegistered(v)}
+            />
+          </section>
+
           {/* Proactive DM & Quota Monitoring */}
           <section
             className="wx-card space-y-4 rounded-lg border p-5 text-xs"
@@ -350,6 +458,14 @@ export const SettingsPanel: React.FC = () => {
               <div className="flex justify-between rounded px-2.5 py-1.5" style={{ backgroundColor: 'var(--wx-card-subtle)' }}>
                 <span>紧急终止当前群所有子进程</span>
                 <kbd className="font-mono font-semibold text-rose-500">停止全部</kbd>
+              </div>
+              <div className="flex justify-between rounded px-2.5 py-1.5" style={{ backgroundColor: 'var(--wx-card-subtle)' }}>
+                <span>查找聊天记录与文件</span>
+                <kbd className="font-mono font-semibold">Ctrl+F</kbd>
+              </div>
+              <div className="flex justify-between rounded px-2.5 py-1.5" style={{ backgroundColor: 'var(--wx-card-subtle)' }}>
+                <span>传入文件 / 文件夹 / 截图</span>
+                <kbd className="font-mono font-semibold">拖拽 / Ctrl+V</kbd>
               </div>
               <div className="flex justify-between rounded px-2.5 py-1.5" style={{ backgroundColor: 'var(--wx-card-subtle)' }}>
                 <span>切换新话题重置 Session</span>
