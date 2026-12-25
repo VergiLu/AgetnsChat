@@ -1,0 +1,12 @@
+node_modules/
+out/
+dist/
+Application/
+.vite/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.tsbuildinfo
+*.log
+.DS_Store
+Thumbs.db

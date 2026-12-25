@@ -1,0 +1,45 @@
+appId: com.agentschat.desktop
+productName: AgentsChat
+directories:
+  output: dist
+  buildResources: build
+electronLanguages:
+  - zh-CN
+  - en-US
+files:
+  - out/**/*
+  - package.json
+  - "!**/node_modules/**/*"
+extraResources:
+  - from: resources/bin
+    to: bin
+    filter:
+      - "**/*"
+  - from: resources/scripts
+    to: scripts
+    filter:
+      - "**/*"
+  - from: resources/icon.png
+    to: icon.png
+asar: true
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  include: build/installer.nsh
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  installerHeaderIcon: build/icon.ico
+  differentialPackage: false
+portable:
+  artifactName: ${productName}-${version}-portable.exe

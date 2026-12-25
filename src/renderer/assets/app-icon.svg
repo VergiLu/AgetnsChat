@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <!-- Crisp macOS / Win11 continuous squircle (480x480, ~22% visual corner radius) -->
+    <clipPath id="squircle-clip">
+      <path d="M 130 16 L 382 16 C 454 16 496 58 496 130 L 496 382 C 496 454 454 496 382 496 L 130 496 C 58 496 16 454 16 382 L 16 130 C 16 58 58 16 130 16 Z" />
+    </clipPath>
+
+    <!-- Luminous emerald WeChat-green base gradient -->
+    <linearGradient id="bg-emerald" x1="76" y1="20" x2="436" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1AD66D" />
+      <stop offset="48%" stop-color="#07C160" />
+      <stop offset="100%" stop-color="#048A49" />
+    </linearGradient>
+
+    <!-- Subtle top-left luminous bloom -->
+    <radialGradient id="bg-glow" cx="176" cy="84" r="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#76FFB3" stop-opacity="0.28" />
+      <stop offset="46%" stop-color="#1AD66D" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#07C160" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Gentle bottom-right inner depth -->
+    <radialGradient id="bg-depth" cx="428" cy="462" r="290" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#02582D" stop-opacity="0.26" />
+      <stop offset="100%" stop-color="#048A49" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Subtle top specular rim & lower inner bevel -->
+    <linearGradient id="rim-highlight" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.52" />
+      <stop offset="18%" stop-color="#FFFFFF" stop-opacity="0.14" />
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0" />
+      <stop offset="84%" stop-color="#024B26" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#024221" stop-opacity="0.30" />
+    </linearGradient>
+
+    <!-- Secondary overlapping chat bubble fill (soft luminous mint-white) -->
+    <linearGradient id="bubble-secondary" x1="226" y1="222" x2="420" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EEFFF5" />
+      <stop offset="60%" stop-color="#D7FCE7" />
+      <stop offset="100%" stop-color="#BFF5D8" />
+    </linearGradient>
+
+    <!-- Primary front chat bubble fill (crisp pure white) -->
+    <linearGradient id="bubble-primary" x1="120" y1="108" x2="318" y2="334" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="78%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#F2FFF8" />
+    </linearGradient>
+
+    <!-- AI constellation connecting edges -->
+    <linearGradient id="constellation-link" x1="168" y1="168" x2="276" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1CD36E" />
+      <stop offset="100%" stop-color="#059B50" />
+    </linearGradient>
+
+    <!-- Clean modern directional emerald gradient for the 3 AI agent nodes -->
+    <linearGradient id="constellation-node" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#19D66F" />
+      <stop offset="52%" stop-color="#07BD5E" />
+      <stop offset="100%" stop-color="#048E4B" />
+    </linearGradient>
+
+    <!-- Soft grounding shadow for secondary bubble -->
+    <filter id="shadow-back" x="176" y="196" width="286" height="244" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feOffset dx="0" dy="7" in="SourceAlpha" result="off" />
+      <feGaussianBlur stdDeviation="9" in="off" result="blur" />
+      <feFlood flood-color="#025A2E" flood-opacity="0.26" result="color" />
+      <feComposite in="color" in2="blur" operator="in" result="shadow" />
+      <feMerge>
+        <feMergeNode in="shadow" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+
+    <!-- Crisp layered shadow separating front primary bubble over secondary bubble -->
+    <filter id="shadow-front" x="52" y="82" width="346" height="296" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feOffset dx="2" dy="9" in="SourceAlpha" result="off" />
+      <feGaussianBlur stdDeviation="11" in="off" result="blur" />
+      <feFlood flood-color="#025E30" flood-opacity="0.28" result="color" />
+      <feComposite in="color" in2="blur" operator="in" result="shadow" />
+      <feMerge>
+        <feMergeNode in="shadow" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Luminous emerald squircle base -->
+  <g clip-path="url(#squircle-clip)">
+    <rect x="16" y="16" width="480" height="480" fill="url(#bg-emerald)" />
+    <rect x="16" y="16" width="480" height="480" fill="url(#bg-glow)" />
+    <rect x="16" y="16" width="480" height="480" fill="url(#bg-depth)" />
+
+    <!-- Subtle inner specular rim -->
+    <path
+      d="M 130 16 L 382 16 C 454 16 496 58 496 130 L 496 382 C 496 454 454 496 382 496 L 130 496 C 58 496 16 454 16 382 L 16 130 C 16 58 58 16 130 16 Z"
+      stroke="url(#rim-highlight)"
+      stroke-width="7"
+      fill="none"
+    />
+  </g>
+
+  <!-- Hairline outer definition stroke for light/dark taskbar versatility -->
+  <path
+    d="M 130 16.75 L 382 16.75 C 453.5 16.75 495.25 58.5 495.25 130 L 495.25 382 C 495.25 453.5 453.5 495.25 382 495.25 L 130 495.25 C 58.5 495.25 16.75 453.5 16.75 382 L 16.75 130 C 16.75 58.5 58.5 16.75 130 16.75 Z"
+    stroke="#036C37"
+    stroke-opacity="0.28"
+    stroke-width="1.5"
+    fill="none"
+  />
+
+  <!-- Secondary overlapping chat bubble (back-right, soft mint-white, smooth tucked tail) -->
+  <g filter="url(#shadow-back)">
+    <path
+      d="M 318 220 C 378 220 426 258 426 305 C 426 326 416 345 400 359 C 402 371 407 382 411 390 C 413 395 408 400 403 398 C 387 393 372 387 359 381 C 346 386 333 389 318 389 C 258 389 210 351 210 305 C 210 258 258 220 318 220 Z"
+      fill="url(#bubble-secondary)"
+    />
+  </g>
+
+  <!-- Primary chat bubble (front-left, crisp pure white, smooth tucked tail) -->
+  <g filter="url(#shadow-front)">
+    <path
+      d="M 222 108 C 297 108 358 156 358 216 C 358 276 297 324 222 324 C 201 324 181 320 163 313 C 146 322 126 330 107 335 C 101 337 96 332 99 326 C 104 315 110 301 113 285 C 96 267 86 242 86 216 C 86 156 147 108 222 108 Z"
+      fill="url(#bubble-primary)"
+    />
+  </g>
+
+  <!-- 3-Node AI Constellation / Collaboration Glyph (AGY · Codex · DSH) -->
+  <g>
+    <!-- Ultra-subtle inner synergy tint -->
+    <polygon
+      points="222,168 168,247 276,247"
+      fill="#07C160"
+      fill-opacity="0.055"
+    />
+
+    <!-- Crisp connected collaboration links -->
+    <path
+      d="M 222 168 L 168 247 L 276 247 Z"
+      stroke="url(#constellation-link)"
+      stroke-width="9.5"
+      stroke-opacity="0.62"
+      stroke-linejoin="round"
+      stroke-linecap="round"
+      fill="none"
+    />
+
+    <!-- Tight pure-white separation rings around each node -->
+    <circle cx="222" cy="168" r="24.5" fill="#FFFFFF" />
+    <circle cx="168" cy="247" r="24.5" fill="#FFFFFF" />
+    <circle cx="276" cy="247" r="24.5" fill="#FFFFFF" />
+
+    <!-- 3 Crisp Modern Emerald AI Agent Nodes -->
+    <circle cx="222" cy="168" r="20.5" fill="url(#constellation-node)" />
+    <circle cx="168" cy="247" r="20.5" fill="url(#constellation-node)" />
+    <circle cx="276" cy="247" r="20.5" fill="url(#constellation-node)" />
+  </g>
+</svg>

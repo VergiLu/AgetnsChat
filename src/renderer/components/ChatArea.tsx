@@ -1,0 +1,619 @@
+import React, { useMemo, useRef, useState, useEffect, useCallback } from 'react';
+import {
+  FolderOpen,
+  MoreHorizontal,
+  OctagonX,
+  ArrowDown,
+  ChevronDown,
+  Sparkles,
+  AtSign,
+  RefreshCw,
+  GitBranch,
+  BarChart3,
+  ShieldCheck,
+  ShieldAlert
+} from 'lucide-react';
+import appIconUrl from '../assets/app-icon.svg';
+import type { AgentRecord, ChatMode, CliProviderRecord, MessageRecord } from '@shared/types';
+import { useAppStore } from '../store/useAppStore';
+import { MessageBubble } from './MessageBubble';
+import { ChatComposer } from './ChatComposer';
+import { AgentAvatar } from './AgentAvatar';
+import { AgentQuotaSidebar } from './AgentQuotaSidebar';
+import {
+  formatMessageDividerTime,
+  getFolderBasename,
+  shouldShowTimeDivider
+} from '../utils/format';
+
+const CHAT_MODE_META: Record<
+  ChatMode,
+  { label: string; shortDesc: string; icon: React.FC<{ className?: string }> }
+> = {
+  mention: { label: '@点名', shortDesc: '仅回复用户点名', icon: AtSign },
+  auto_discuss: { label: '自由互聊', shortDesc: 'Agent 间可互相 @ 接力', icon: Sparkles },
+  round_robin: { label: '圆桌轮流', shortDesc: '按序依次发言', icon: RefreshCw },
+  pipeline: { label: '流水线', shortDesc: '分阶段接棒产出', icon: GitBranch }
+};
+
+export const ChatArea: React.FC = () => {
+  const groups = useAppStore((s) => s.groups);
+  const activeGroupId = useAppStore((s) => s.activeGroupId);
+  const agents = useAppStore((s) => s.agents);
+  const providers = useAppStore((s) => s.providers);
+  const messagesByGroup = useAppStore((s) => s.messagesByGroup);
+  const turnInfoByGroup = useAppStore((s) => s.turnInfoByGroup);
+  const groupDrawerOpen = useAppStore((s) => s.groupDrawerOpen);
+  const rightPanelTab = useAppStore((s) => s.rightPanelTab);
+  const quotaPanelOpen = useAppStore((s) => s.quotaPanelOpen);
+  const toggleGroupDrawer = useAppStore((s) => s.toggleGroupDrawer);
+  const setQuotaPanelOpen = useAppStore((s) => s.setQuotaPanelOpen);
+  const openDirect = useAppStore((s) => s.openDirect);
+  const selectGroup = useAppStore((s) => s.selectGroup);
+  const pushToast = useAppStore((s) => s.pushToast);
+  const setCreateGroupOpen = useAppStore((s) => s.setCreateGroupOpen);
+  const updateGroup = useAppStore((s) => s.updateGroup);
+  const updateGroupMember = useAppStore((s) => s.updateGroupMember);
+  const pickDirectory = useAppStore((s) => s.pickDirectory);
+  const stopGroup = useAppStore((s) => s.stopGroup);
+  const stopAll = useAppStore((s) => s.stopAll);
+  const continueDiscussion = useAppStore((s) => s.continueDiscussion);
+  const replyToByGroup = useAppStore((s) => s.replyToByGroup);
+  const setReplyTo = useAppStore((s) => s.setReplyTo);
+  const appendToDraft = useAppStore((s) => s.appendToDraft);
+  const setRawLogMessage = useAppStore((s) => s.setRawLogMessage);
+
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [isAtBottom, setIsAtBottom] = useState(true);
+  const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const seenMsgIdsRef = useRef<Set<string>>(new Set());
+  const seenGroupRef = useRef<string | null>(null);
+
+  const group = useMemo(
+    () => groups.find((g) => g.id === activeGroupId) ?? null,
+    [groups, activeGroupId]
+  );
+
+  const agentMap = useMemo(() => {
+    const map = new Map<string, AgentRecord>();
+    for (const a of agents) map.set(a.id, a);
+    return map;
+  }, [agents]);
+
+  const providerMap = useMemo(() => {
+    const map = new Map<string, CliProviderRecord>();
+    for (const p of providers) map.set(p.id, p);
+    return map;
+  }, [providers]);
+
+  const messages = useMemo(
+    () => (group ? messagesByGroup[group.id] ?? [] : []),
+    [group, messagesByGroup]
+  );
+
+  const messageById = useMemo(() => {
+    const map = new Map<string, MessageRecord>();
+    for (const m of messages) map.set(m.messageId, m);
+    return map;
+  }, [messages]);
+
+  const memberAgents = useMemo(() => {
+    if (!group) return [];
+    return [...group.members]
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map((m) => agentMap.get(m.agentId))
+      .filter((a): a is AgentRecord => Boolean(a));
+  }, [group, agentMap]);
+
+  const mentionNames = useMemo(
+    () => memberAgents.flatMap((a) => [a.name, a.providerId]),
+    [memberAgents]
+  );
+
+  const totalGlobalActive = useMemo(
+    () => groups.reduce((acc, g) => acc + (g.activeAgentIds?.length || 0), 0),
+    [groups]
+  );
+
+  // Close mode menu on outside click
+  useEffect(() => {
+    if (!modeMenuOpen) return;
+    const close = () => setModeMenuOpen(false);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [modeMenuOpen]);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+    setIsAtBottom(true);
+    setHasUnseenBelow(false);
+  }, []);
+
+  // Snap to bottom when switching groups and snapshot history IDs so history doesn't re-animate
+  useEffect(() => {
+    seenGroupRef.current = group?.id ?? null;
+    seenMsgIdsRef.current = new Set(messages.map((m) => m.messageId));
+    setIsAtBottom(true);
+    setHasUnseenBelow(false);
+    requestAnimationFrame(() => scrollToBottom('auto'));
+  }, [group?.id, scrollToBottom]);
+
+  // Track newly appended messages after initial group load
+  const newMsgIds = useMemo(() => {
+    if (!group || seenGroupRef.current !== group.id) return new Set<string>();
+    const fresh = new Set<string>();
+    for (const m of messages) {
+      if (!seenMsgIdsRef.current.has(m.messageId)) {
+        fresh.add(m.messageId);
+      }
+    }
+    return fresh;
+  }, [group, messages]);
+
+  useEffect(() => {
+    if (!group) return;
+    if (seenGroupRef.current !== group.id) {
+      seenGroupRef.current = group.id;
+      seenMsgIdsRef.current = new Set(messages.map((m) => m.messageId));
+      return;
+    }
+    for (const m of messages) {
+      seenMsgIdsRef.current.add(m.messageId);
+    }
+  }, [group, messages]);
+
+  // Smooth auto-scroll on new messages / streaming chunks if near bottom
+  const lastMsg = messages[messages.length - 1];
+  const lastSig = lastMsg
+    ? `${lastMsg.messageId}:${lastMsg.content.length}:${lastMsg.thinkingText.length}:${lastMsg.toolEvents.length}:${lastMsg.status}`
+    : '';
+
+  useEffect(() => {
+    if (!group) return;
+    if (isAtBottom) {
+      requestAnimationFrame(() => scrollToBottom('auto'));
+    } else if (messages.length > 0) {
+      setHasUnseenBelow(true);
+    }
+  }, [messages.length, lastSig, isAtBottom, group?.id, scrollToBottom]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distFromBottom < 72;
+    setIsAtBottom(nearBottom);
+    if (nearBottom) setHasUnseenBelow(false);
+  };
+
+  const getSenderName = (msg?: MessageRecord) => {
+    if (!msg) return '';
+    if (msg.senderType === 'user') return '我';
+    if (msg.senderType === 'system') return '系统';
+    return agentMap.get(msg.senderId)?.name || msg.senderId;
+  };
+
+  if (!group) {
+    return (
+      <main
+        className="wx-view-enter flex flex-1 flex-col items-center justify-center p-8 text-center select-none"
+        style={{ backgroundColor: 'var(--wx-chat-bg)' }}
+      >
+        <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl shadow-md">
+          <img
+            src={appIconUrl}
+            alt="AgentsChat"
+            draggable={false}
+            className="h-16 w-16 rounded-2xl object-contain"
+          />
+        </div>
+        <h2 className="text-base font-semibold text-[var(--wx-text-primary)]">
+          欢迎使用 AgentsChat
+        </h2>
+        <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-[var(--wx-text-muted)]">
+          选择左侧一个群聊，或点击下方按钮把本地 Codex、AGY、DSH 拉进同一个微信群实时协作。
+        </p>
+        <button
+          type="button"
+          onClick={() => setCreateGroupOpen(true)}
+          className="wx-pressable mt-5 rounded-md bg-[#07C160] px-5 py-2 text-xs font-medium text-white hover:bg-[#06AD56] shadow-sm cursor-pointer"
+        >
+          + 发起新群聊
+        </button>
+      </main>
+    );
+  }
+
+  const isDirect = group.kind === 'direct';
+  const directMember = isDirect ? group.members[0] ?? null : null;
+  const directAgent = isDirect
+    ? agentMap.get(group.directAgentId ?? directMember?.agentId ?? '') ?? memberAgents[0] ?? null
+    : null;
+  const directProvider = directAgent ? providerMap.get(directAgent.providerId) : undefined;
+  const rightPanelVisible = quotaPanelOpen || groupDrawerOpen;
+  const isInfoDrawerActive = groupDrawerOpen && rightPanelTab === 'info';
+
+  const groupActiveIds = group.activeAgentIds ?? [];
+  const isGroupRunning = groupActiveIds.length > 0;
+  const anyRunning = isGroupRunning || totalGlobalActive > 0;
+  const turnInfo = turnInfoByGroup[group.id];
+  const currentMode = CHAT_MODE_META[group.chatMode] || CHAT_MODE_META.mention;
+  const CurrentModeIcon = currentMode.icon;
+  const replyTo = replyToByGroup[group.id] ?? null;
+
+  const handlePickWorkspace = async () => {
+    const picked = await pickDirectory(group.workspacePath || undefined);
+    if (picked) {
+      await updateGroup(group.id, { workspacePath: picked });
+    }
+  };
+
+  const handleToggleDirectWrite = async () => {
+    if (!directAgent || !directMember) return;
+    const nextWrite = !directMember.allowWrite;
+    await updateGroupMember(group.id, directAgent.id, { allowWrite: nextWrite });
+    pushToast(
+      nextWrite ? 'warning' : 'info',
+      nextWrite
+        ? `已允许 ${directAgent.name} 在私聊中写入工作区`
+        : `已将 ${directAgent.name} 私聊切换为只读沙箱`
+    );
+  };
+
+  const handleAskOtherComment = (msg: MessageRecord, target?: AgentRecord) => {
+    setReplyTo(group.id, msg);
+    if (target) {
+      appendToDraft(group.id, `@${target.name} 请点评一下这条内容 `);
+    }
+  };
+
+  return (
+    <div className="flex min-w-0 flex-1 overflow-hidden">
+      {/* Main Chat Column */}
+      <main
+        className="flex min-w-0 flex-1 flex-col"
+        style={{ backgroundColor: 'var(--wx-chat-bg)' }}
+      >
+        {/* Top Chat Header */}
+        <header
+          className="flex h-[56px] shrink-0 items-center justify-between gap-3 border-b px-5 backdrop-blur-md select-none"
+          style={{
+            backgroundColor: 'var(--wx-header-bg)',
+            borderColor: 'var(--wx-border)'
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            {isDirect ? (
+              <>
+                <AgentAvatar
+                  name={directAgent?.name || group.name}
+                  color={directAgent?.color}
+                  size="sm"
+                  status={directProvider?.status}
+                  showStatusDot
+                />
+                <h1 className="truncate text-[15.5px] font-semibold text-[var(--wx-text-primary)]">
+                  {directAgent?.name || group.name}
+                </h1>
+                <span className="hidden sm:inline-flex shrink-0 rounded bg-black/[0.06] dark:bg-white/[0.09] px-1.5 py-[1px] font-mono text-[10.5px] text-[var(--wx-text-muted)]">
+                  {directProvider?.displayName || directAgent?.providerId?.toUpperCase() || 'CLI'}
+                  {directAgent?.model ? ` · ${directAgent.model}` : ''}
+                </span>
+                <span className="shrink-0 rounded-full bg-[#07C160]/12 px-2 py-0.5 text-[10.5px] font-medium text-[#07C160]">
+                  1对1任务
+                </span>
+              </>
+            ) : (
+              <>
+                <h1 className="truncate text-[15.5px] font-semibold text-[var(--wx-text-primary)]">
+                  {group.name}
+                </h1>
+                <span className="shrink-0 text-xs text-[var(--wx-text-muted)]">
+                  ({group.members.length + 1})
+                </span>
+              </>
+            )}
+
+            {/* Clickable Workspace Chip */}
+            <button
+              type="button"
+              onClick={handlePickWorkspace}
+              title={
+                group.workspacePath
+                  ? `工作区: ${group.workspacePath}（点击切换文件夹）`
+                  : '未绑定工作区，点击选择本地文件夹'
+              }
+              className={`hidden md:inline-flex max-w-[180px] items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                group.workspacePath
+                  ? 'border-[#07C160]/35 bg-[#07C160]/10 text-[#059669] dark:text-[#4ADE80] hover:bg-[#07C160]/15'
+                  : 'border-[var(--wx-border-strong)] text-[var(--wx-text-muted)] hover:bg-black/5 dark:hover:bg-white/10'
+              }`}
+            >
+              <FolderOpen className="h-3 w-3 shrink-0" />
+              <span className="truncate">
+                {group.workspacePath ? getFolderBasename(group.workspacePath) : '绑定工作区'}
+              </span>
+            </button>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {/* DM Quick Read-Only / Allow-Write Toggle OR Group Mode Switcher */}
+            {isDirect ? (
+              directMember && (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleDirectWrite()}
+                  title={
+                    directMember.allowWrite
+                      ? '当前允许写入工作区，点击切换为只读沙箱'
+                      : '当前为只读沙箱，点击切换为允许写入'
+                  }
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                    directMember.allowWrite
+                      ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                      : 'border-[var(--wx-border-strong)] text-[var(--wx-text-secondary)] hover:bg-black/5 dark:hover:bg-white/10'
+                  }`}
+                >
+                  {directMember.allowWrite ? (
+                    <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
+                  ) : (
+                    <ShieldCheck className="h-3.5 w-3.5 text-[#07C160]" />
+                  )}
+                  <span>{directMember.allowWrite ? '允许写入' : '只读'}</span>
+                </button>
+              )
+            ) : (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setModeMenuOpen((v) => !v);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium text-[var(--wx-text-primary)] hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                  style={{ borderColor: 'var(--wx-border-strong)' }}
+                  title="切换群聊协作模式"
+                >
+                  <CurrentModeIcon className="h-3.5 w-3.5 text-[#07C160]" />
+                  <span>{currentMode.label}</span>
+                  <ChevronDown className="h-3 w-3 text-[var(--wx-text-muted)]" />
+                </button>
+
+                {modeMenuOpen && (
+                  <div
+                    className="wx-popover-in absolute right-0 top-full z-40 mt-1.5 w-[210px] rounded-lg border py-1"
+                    style={{
+                      backgroundColor: 'var(--wx-popover-bg)',
+                      borderColor: 'var(--wx-border-strong)'
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {(Object.keys(CHAT_MODE_META) as ChatMode[]).map((modeKey) => {
+                      const meta = CHAT_MODE_META[modeKey];
+                      const Icon = meta.icon;
+                      const active = group.chatMode === modeKey;
+                      return (
+                        <button
+                          key={modeKey}
+                          type="button"
+                          onClick={() => {
+                            updateGroup(group.id, { chatMode: modeKey });
+                            setModeMenuOpen(false);
+                          }}
+                          className={`flex w-full items-start gap-2.5 px-3 py-2 text-left transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[#07C160]/12 text-[#07C160]'
+                              : 'text-[var(--wx-text-primary)] hover:bg-black/5 dark:hover:bg-white/10'
+                          }`}
+                        >
+                          <Icon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium">{meta.label}</div>
+                            <div className="text-[10.5px] text-[var(--wx-text-muted)]">
+                              {meta.shortDesc}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Prominent Red Stop All Button */}
+            {anyRunning && (
+              <button
+                type="button"
+                onClick={() => (isGroupRunning ? stopGroup(group.id) : stopAll())}
+                title={
+                  isGroupRunning
+                    ? '立即终止本会话所有正在运行的 CLI 子进程'
+                    : '立即终止全部会话中正在运行的 CLI 子进程'
+                }
+                className="wx-pressable inline-flex items-center gap-1.5 rounded-md bg-[#FA5151] px-3 py-1 text-xs font-semibold text-white shadow-sm hover:bg-[#E04343] cursor-pointer"
+              >
+                <OctagonX className="h-3.5 w-3.5 animate-pulse" />
+                <span>停止全部</span>
+              </button>
+            )}
+
+            {/* Restore Quota Sidebar Button when collapsed */}
+            {!rightPanelVisible && (
+              <button
+                type="button"
+                onClick={() => void setQuotaPanelOpen(true)}
+                title="展开额度监控面板"
+                className="wx-pressable inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium text-[var(--wx-text-secondary)] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                style={{ borderColor: 'var(--wx-border-strong)' }}
+              >
+                <BarChart3 className="h-3.5 w-3.5 text-[#07C160]" />
+                <span>额度</span>
+              </button>
+            )}
+
+            {/* Group Info Drawer Toggle */}
+            <button
+              type="button"
+              onClick={() => toggleGroupDrawer()}
+              title="群聊信息与设置"
+              className={`wx-pressable flex h-8 w-8 items-center justify-center rounded-md cursor-pointer ${
+                isInfoDrawerActive
+                  ? 'bg-[#07C160]/15 text-[#07C160]'
+                  : 'text-[var(--wx-text-secondary)] hover:bg-black/5 dark:hover:bg-white/10'
+              }`}
+            >
+              <MoreHorizontal className="h-5 w-5" />
+            </button>
+          </div>
+        </header>
+
+        {/* Subtle Group Announcement Strip (group only, if set) */}
+        {!isDirect && group.announcement?.trim() && (
+          <div
+            onClick={() => toggleGroupDrawer(true)}
+            className="flex shrink-0 cursor-pointer items-center gap-2 border-b px-5 py-1.5 text-[11.5px] text-[var(--wx-text-secondary)] hover:bg-black/[0.02] dark:hover:bg-white/[0.02]"
+            style={{
+              backgroundColor: 'var(--wx-card-subtle)',
+              borderColor: 'var(--wx-border)'
+            }}
+            title="点击查看或编辑群公告"
+          >
+            <span className="shrink-0 rounded bg-[#07C160]/15 px-1.5 py-[1px] text-[10px] font-semibold text-[#07C160]">
+              群公告
+            </span>
+            <span className="truncate">{group.announcement}</span>
+          </div>
+        )}
+
+        {/* Message Stream Area */}
+        <div key={group.id} className="wx-chat-enter relative min-h-0 flex-1">
+          <div
+            ref={scrollRef}
+            onScroll={handleScroll}
+            className="h-full overflow-y-auto py-3"
+          >
+            {messages.length === 0 ? (
+              <div className="flex h-full flex-col items-center justify-center px-6 text-center select-none">
+                {isDirect ? (
+                  <>
+                    <p className="text-xs font-medium text-[var(--wx-text-secondary)]">
+                      与「{directAgent?.name || group.name}」的 1 对 1 私聊任务窗口已就绪
+                    </p>
+                    <p className="mt-1.5 max-w-md text-[11.5px] leading-relaxed text-[var(--wx-text-muted)]">
+                      直接输入需求或问题即可下发任务，无需使用 <code className="rounded bg-black/5 dark:bg-white/10 px-1 py-0.5">@</code> 提及。
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-xs font-medium text-[var(--wx-text-secondary)]">
+                      群聊「{group.name}」已准备就绪
+                    </p>
+                    <p className="mt-1.5 max-w-md text-[11.5px] leading-relaxed text-[var(--wx-text-muted)]">
+                      当前成员：{memberAgents.map((a) => a.name).join('、') || '暂无'}。
+                      试试输入 <code className="rounded bg-black/5 dark:bg-white/10 px-1 py-0.5">@所有人</code> 或{' '}
+                      <code className="rounded bg-black/5 dark:bg-white/10 px-1 py-0.5">
+                        @{memberAgents[0]?.name || 'Codex'}
+                      </code>{' '}
+                      发起第一场多 Agent 协作讨论！
+                    </p>
+                  </>
+                )}
+              </div>
+            ) : (
+              messages.map((msg, idx) => {
+                const prev = idx > 0 ? messages[idx - 1] : null;
+                const showDivider = shouldShowTimeDivider(prev?.createdAt, msg.createdAt);
+                const agent = msg.senderType === 'agent' ? agentMap.get(msg.senderId) : undefined;
+                const provider = agent ? providerMap.get(agent.providerId) : undefined;
+                const replied = msg.replyToMessageId
+                  ? messageById.get(msg.replyToMessageId)
+                  : undefined;
+                const otherMembers = memberAgents.filter((m) => m.id !== msg.senderId);
+
+                return (
+                  <React.Fragment key={msg.messageId}>
+                    {showDivider && (
+                      <div className="my-3 flex justify-center select-none">
+                        <span className="rounded px-2 py-0.5 text-[11px] text-[var(--wx-text-muted)]">
+                          {formatMessageDividerTime(msg.createdAt)}
+                        </span>
+                      </div>
+                    )}
+                    <MessageBubble
+                      message={msg}
+                      agent={agent}
+                      provider={provider}
+                      repliedMessage={replied}
+                      repliedSenderName={getSenderName(replied)}
+                      mentionNames={mentionNames}
+                      otherMembers={otherMembers}
+                      isDirect={isDirect}
+                      animateEnter={newMsgIds.has(msg.messageId)}
+                      onQuoteReply={(target) => setReplyTo(group.id, target)}
+                      onAskOtherComment={handleAskOtherComment}
+                      onViewRawLog={(target) => setRawLogMessage(target)}
+                      onContinueDiscussion={(extra) => continueDiscussion(group.id, extra)}
+                      onOpenDirect={(agentId) => void openDirect(agentId)}
+                      onJumpToGroup={(groupId) => void selectGroup(groupId)}
+                    />
+                  </React.Fragment>
+                );
+              })
+            )}
+
+            {/* Bottom Active Typing Status Pill */}
+            {isGroupRunning && (
+              <div className="my-2 flex justify-center px-5">
+                <div className="inline-flex items-center gap-2 rounded-full border border-[#07C160]/30 bg-[#07C160]/10 px-3 py-1 text-[11.5px] font-medium text-[#059669] dark:text-[#4ADE80]">
+                  <span className="h-2 w-2 rounded-full bg-[#07C160] animate-ping" />
+                  <span>
+                    {groupActiveIds
+                      .map((id) => agentMap.get(id)?.name || id)
+                      .join('、')}{' '}
+                    正在回复
+                    {turnInfo
+                      ? ` · 自动讨论第 ${turnInfo.currentTurn}/${turnInfo.maxAutoTurns} 轮`
+                      : '...'}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Floating Jump-to-Bottom Button */}
+          {!isAtBottom && (
+            <button
+              type="button"
+              onClick={() => scrollToBottom('smooth')}
+              className="absolute bottom-4 right-5 z-20 inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-lg transition-all hover:scale-105 cursor-pointer"
+              style={{
+                backgroundColor: 'var(--wx-card-bg)',
+                borderColor: hasUnseenBelow ? '#07C160' : 'var(--wx-border-strong)',
+                color: hasUnseenBelow ? '#07C160' : 'var(--wx-text-primary)'
+              }}
+            >
+              <ArrowDown className="h-3.5 w-3.5" />
+              <span>{hasUnseenBelow ? '有新消息' : '回到底部'}</span>
+            </button>
+          )}
+        </div>
+
+        {/* Bottom Composer */}
+        <ChatComposer
+          group={group}
+          memberAgents={memberAgents}
+          providerMap={providerMap}
+          replyTo={replyTo}
+          replySenderName={getSenderName(replyTo ?? undefined)}
+        />
+      </main>
+
+      {/* Shared Right 272px Sidebar (Quota Monitor / Group & DM Info Drawer with smooth width+opacity slide) */}
+      <AgentQuotaSidebar group={group} open={rightPanelVisible} />
+    </div>
+  );
+};
